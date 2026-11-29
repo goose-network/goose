@@ -198,13 +198,15 @@ type ExitCheck struct {
 // is [HopProbe, route] and its Target is the target's host:port, like every
 // other metric row; the full URL lives on the HTTPProbe record.
 //
-// These rows are informational: unlike a HopLocal row (a bare TCP dial of an
-// outbound's own server, where a failure really means "the local network
-// cannot reach it"), an HTTP probe can fail because of the TARGET — a blocked
-// site, a TLS mismatch, a 5xx — while the route itself is perfectly usable.
-// Feeding those failures into the reachability verdicts would drop a healthy
-// outbound from routing because one probed site disliked it, so the metrics
-// store records the rows for display and skips them for verdicts.
+// These metric rows are the display copy: unlike a HopLocal row (a bare TCP
+// dial of an outbound's own server, where a failure really means "the local
+// network cannot reach it"), an HTTP probe can fail because of the TARGET — a
+// blocked site, a TLS mismatch, a 5xx — while the route itself is perfectly
+// usable, so the store never derives verdicts from the row's bare
+// success/failure bit. The verdict evidence lives on the HTTPProbe record
+// (its classified phase and reason), which the store folds into the same
+// per-outbound reachability view with a leg-aware rule: only a local-leg
+// failure (dns/connect) demotes the entry hop, and any success revives it.
 const HopProbe = "probe"
 
 // HTTPProbeSpec is one HTTP reachability probe round: issue this request
@@ -346,7 +348,9 @@ type HTTPProbe struct {
 	// it (GET /api/probes/full/{id}); Depth is the chain length the attempt
 	// probed (1 = local → one outbound). Both are zero/empty on records from
 	// a plain probe round (RunHTTPProbes), which has no job and probes routes
-	// rather than pinned depths.
+	// rather than pinned depths. Every record — plain or full-probe — feeds
+	// the metrics store's per-outbound reachability view with the leg-aware
+	// rule HopProbe documents, so routing's filters see the evidence.
 	FullProbeID string `json:"full_probe_id,omitempty"`
 	Depth       int    `json:"depth,omitempty"`
 }

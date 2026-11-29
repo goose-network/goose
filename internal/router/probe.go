@@ -12,10 +12,13 @@
 // Routing then filters by those metrics: a pool's first-hop candidates are
 // narrowed to outbounds whose latest local verdict is not a failure
 // (reachableCandidates), so a blocked server drops out of selection until a
-// later round — or a successful request — measures it reachable again. A
-// server that needs a relay is reached through explicit config instead: a
-// chain layer, or the outbound's upstream_proxy; those paths are measured
-// per hop like any other request.
+// later round — or a successful request — measures it reachable again. The
+// verdicts are durable (the metrics store's outbounds bucket) and shared:
+// HTTP probe rounds and full-probe sweeps fold their leg-aware evidence into
+// the same view, so a sweep's results keep filtering pools and chains across
+// a restart even with the dial sweep disabled. A server that needs a relay is
+// reached through explicit config instead: a chain layer, or the outbound's
+// upstream_proxy; those paths are measured per hop like any other request.
 //
 // Probing dials exactly the transport dispatch uses for a first hop: a stack
 // dial to the server's address.

@@ -218,10 +218,13 @@ func TestProbeResultsListAndFilter(t *testing.T) {
 	assert.NotContains(t, string(body), `"p2"`)
 }
 
-// TestProbeRowsDoNotSetReachability asserts an HTTP probe's metric row is
-// informational: a failing probe through a route must not mark that route's
-// outbound unreachable, because the failure may be the target's.
-func TestProbeRowsDoNotSetReachability(t *testing.T) {
+// TestProbeMetricRowsStayDisplayOnly asserts an HTTP probe's metric row is
+// the display copy: it lands in the metrics feed but never moves reachability
+// itself. The verdict evidence rides the HTTPProbe record (phase, reason,
+// route), which the store folds in with the leg-aware rule — deriving it from
+// both would double-count, and the bare row cannot tell a target-side failure
+// from a local one.
+func TestProbeMetricRowsStayDisplayOnly(t *testing.T) {
 	hs, ms := newProbeServer(t, &fakeProber{})
 	require.NoError(t, ms.Record(core.RequestMetric{
 		ID:        "m1",
@@ -238,7 +241,7 @@ func TestProbeRowsDoNotSetReachability(t *testing.T) {
 	}, 5*time.Second, 100*time.Millisecond)
 
 	_, _, measured := ms.Reachability("outbound:a")
-	assert.False(t, measured, "a probe row must not produce a reachability verdict")
+	assert.False(t, measured, "the display metric row must not produce a reachability verdict")
 	assert.Zero(t, ms.Stats("outbound:a").SuccessRate)
 }
 

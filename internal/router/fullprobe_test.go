@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/goose-network/goose/internal/config"
 	"github.com/goose-network/goose/internal/core"
+	"github.com/goose-network/goose/internal/metrics"
+	"github.com/goose-network/goose/internal/stack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -110,8 +113,8 @@ func TestFullProbeDiscoversRescuePath(t *testing.T) {
 		return false
 	}, 5*time.Second, 25*time.Millisecond, "depth-2 success probe row never landed")
 
-	// The success also lands as an informational metric row (chain starts
-	// with the probe pseudo-hop, so it never feeds reachability verdicts).
+	// The success also lands as a display metric row (chain starts with the
+	// probe pseudo-hop; the verdict evidence rides the probe row itself).
 	require.Eventually(t, func() bool {
 		rows, err := f.ms.Recent(200)
 		require.NoError(t, err)
@@ -293,4 +296,71 @@ func TestFullProbeCapacitySentinel(t *testing.T) {
 		f.router.CancelFullProbe(id)
 		awaitFullProbe(t, f.router, id)
 	}
+}
+
+// TestFullProbeResultsFilterSelection is the shared-store goal end to end: a
+// full-probe sweep's attempt results feed the same durable per-outbound
+// reachability view the dial sweep writes, so pool/chain first-hop narrowing
+// uses them — with the dial sweep DISABLED, and across a restart. The dead
+// outbound's own server refuses the local dial (a local-leg failure), the
+// working one proxies the target; the sweep must demote only the dead one,
+// and a fresh router on the same DB must keep filtering by those verdicts.
+func TestFullProbeResultsFilterSelection(t *testing.T) {
+	registerTestPlugins()
+	addr := socks5Server(t)
+	stk, err := stack.New("system")
+	require.NoError(t, err)
+	t.Cleanup(func() { stk.Close() })
+	cfg := config.NewStore() // Probes zero value: no dial sweep
+	cfg.SetOutbound(&config.OutboundSpec{ID: "work", Protocol: "socks5", Config: map[string]any{"address": addr}})
+	cfg.SetOutbound(&config.OutboundSpec{ID: "dead", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:1"}})
+	cfg.SetPool(&config.Pool{ID: "fleet", OutboundIDs: []string{"work", "dead"}, Selector: config.SelectorSpec{Type: "random"}})
+
+	dbPath := t.TempDir() + "/m.db"
+	ms, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	r := New(cfg, ms, stk)
+	srv := probeTarget(t)
+
+	j0, err := r.StartFullProbe(core.FullProbeSpec{
+		Target:         srv.URL,
+		Timeout:        5 * time.Second,
+		RPS:            100,
+		MaxDepth:       1,
+		CatchupSeconds: -1, // static fleet: one final top-up pass, no tail wait
+	})
+	require.NoError(t, err)
+	j := awaitFullProbe(t, r, j0.ID)
+	require.Equal(t, core.FullProbeDone, j.State, "job error: %s", j.Error)
+	require.Len(t, j.Levels, 1)
+	assert.Equal(t, 1, j.Levels[0].Success)
+	assert.Equal(t, 1, j.Levels[0].Failed)
+
+	// The sweep's verdicts landed in the shared view: work reachable, dead not.
+	ok, _, measured := ms.Reachability("work")
+	require.True(t, measured, "the depth-1 success must set a verdict")
+	assert.True(t, ok)
+	ok, _, measured = ms.Reachability("dead")
+	require.True(t, measured, "the depth-1 local-leg failure must set a verdict")
+	assert.False(t, ok)
+
+	// The filtering site reads them: the pool's first-hop candidates drop dead.
+	pool, _ := r.snapshotPool("fleet")
+	cands := r.reachableCandidates(pool.candidates)
+	require.Len(t, cands, 1)
+	assert.Equal(t, "work", cands[0].ID())
+
+	// Restart with the dial sweep still disabled: the durable verdicts keep
+	// narrowing selection immediately, before any new probe runs.
+	r.Close()
+	require.NoError(t, ms.Close())
+	ms2, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { ms2.Close() })
+	r2 := New(cfg, ms2, stk)
+	t.Cleanup(r2.Close)
+	pool, _ = r2.snapshotPool("fleet")
+	cands = r2.reachableCandidates(pool.candidates)
+	require.Len(t, cands, 1, "the sweep's verdicts must survive the restart")
+	assert.Equal(t, "work", cands[0].ID())
 }

@@ -47,8 +47,8 @@ func probeTarget(t *testing.T) *httptest.Server {
 
 // newProbeOnlyRouter builds a router whose dial sweep is disabled and which
 // has one SOCKS5 outbound, so the only metric rows in play are HTTP probe
-// rows. That isolation is what makes "probe rows never set a reachability
-// verdict" observable.
+// rows. That isolation is what makes the probe rows' leg-aware reachability
+// evidence observable on its own.
 func newProbeOnlyRouter(t *testing.T) (*Router, *metrics.Store) {
 	t.Helper()
 	registerTestPlugins()
@@ -314,7 +314,13 @@ func TestHTTPProbeDedupesTargets(t *testing.T) {
 // a probe that fails because of the TARGET (a closed port) leaves the route's
 // reachability unmeasured, so routing does not drop a healthy outbound over
 // it. The metric row is still recorded, for display.
-func TestHTTPProbeRowsStayInformational(t *testing.T) {
+// TestHTTPProbeTargetFailureSetsNoVerdict verifies the leg-aware rule's
+// protective side: a probe through a WORKING proxy toward a target that
+// refuses the connection fails on the proxy→target leg (phase "proxy"), so it
+// must not demote the proxy's local reachability — the route is fine, the
+// target is what refused. Nor may it feed the outbound's latency stats (the
+// latency is target-bound, not hop-bound).
+func TestHTTPProbeTargetFailureSetsNoVerdict(t *testing.T) {
 	r, ms := newProbeOnlyRouter(t)
 
 	res, err := r.RunHTTPProbes(context.Background(), core.HTTPProbeSpec{
@@ -326,9 +332,10 @@ func TestHTTPProbeRowsStayInformational(t *testing.T) {
 	require.Len(t, res, 1)
 	assert.False(t, res[0].Success)
 	assert.NotEmpty(t, res[0].Error)
+	assert.Equal(t, "proxy", res[0].Phase, "the refusal is beyond the local leg")
 
 	_, _, measured := ms.Reachability("work")
-	assert.False(t, measured, "a failed HTTP probe must not produce a reachability verdict")
+	assert.False(t, measured, "a target-side failure must not produce a reachability verdict")
 	assert.Empty(t, ms.Stats("work").Samples, "a probe row must not feed an outbound's latency stats")
 
 	// The row exists, tagged as a probe row, so the metrics table shows it.
@@ -344,6 +351,68 @@ func TestHTTPProbeRowsStayInformational(t *testing.T) {
 		}
 		return false
 	}, 5*time.Second, 100*time.Millisecond, "probe metric row never landed")
+}
+
+// TestHTTPProbeVerdictsFeedFiltering verifies the goal of the shared probe
+// store: a probe round's results land in the same durable per-outbound view
+// the dial sweep writes, and routing's first-hop narrowing reads them. A
+// success marks the outbound reachable; a local-leg failure (the proxy's own
+// server refuses the dial) marks it unreachable and drops it from selection —
+// including after a restart, with the dial sweep still disabled.
+func TestHTTPProbeVerdictsFeedFiltering(t *testing.T) {
+	registerTestPlugins()
+	addr := socks5Server(t)
+	stk, err := stack.New("system")
+	require.NoError(t, err)
+	t.Cleanup(func() { stk.Close() })
+	cfg := config.NewStore() // Probes zero value: no dial sweep
+	cfg.SetOutbound(&config.OutboundSpec{ID: "work", Protocol: "socks5", Config: map[string]any{"address": addr}})
+	cfg.SetOutbound(&config.OutboundSpec{ID: "dead", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:1"}})
+	cfg.SetPool(&config.Pool{ID: "fleet", OutboundIDs: []string{"work", "dead"}, Selector: config.SelectorSpec{Type: "random"}})
+
+	dbPath := t.TempDir() + "/m.db"
+	ms, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	r := New(cfg, ms, stk)
+	target := probeTarget(t)
+
+	// One round over both outbounds: work succeeds, dead's own server refuses
+	// the local dial — a local-leg failure.
+	res, err := r.RunHTTPProbes(context.Background(), core.HTTPProbeSpec{
+		Targets: []string{target.URL + "/ip"},
+		Timeout: 5 * time.Second,
+	})
+	require.NoError(t, err)
+	require.Len(t, res, 2)
+
+	ok, _, measured := ms.Reachability("work")
+	require.True(t, measured, "a successful probe must set a verdict")
+	assert.True(t, ok)
+	ok, _, measured = ms.Reachability("dead")
+	require.True(t, measured, "a local-leg failure must set a verdict")
+	assert.False(t, ok, "the proxy's own server refusing the dial is a local reachability failure")
+
+	// The filtering site reads the probe results: the dead member is dropped
+	// from the pool's first-hop candidates, the working one survives.
+	pool, _ := r.snapshotPool("fleet")
+	cands := r.reachableCandidates(pool.candidates)
+	require.Len(t, cands, 1)
+	assert.Equal(t, "work", cands[0].ID())
+
+	// Restart: close router and store, reopen the same DB. The verdicts are
+	// durable, so a fresh router with the dial sweep still disabled narrows
+	// the pool by the probe results immediately.
+	r.Close()
+	require.NoError(t, ms.Close())
+	ms2, err := metrics.Open(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { ms2.Close() })
+	r2 := New(cfg, ms2, stk)
+	t.Cleanup(r2.Close)
+	pool, _ = r2.snapshotPool("fleet")
+	cands = r2.reachableCandidates(pool.candidates)
+	require.Len(t, cands, 1, "the probe verdicts must survive the restart")
+	assert.Equal(t, "work", cands[0].ID())
 }
 
 // TestScheduledHTTPProbeRound verifies the engine config drives a scheduled

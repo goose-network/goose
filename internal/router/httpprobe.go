@@ -19,8 +19,11 @@
 // Probe rows are recorded twice: as a durable core.HTTPProbe (the response
 // detail, read back by GET /api/probes/results) and as a core.RequestMetric
 // row with Chain [core.HopProbe, route] so the metrics table shows probe
-// traffic alongside request and dial-probe rows. Neither feeds the
-// reachability verdicts routing filters on — see core.HopProbe for why.
+// traffic alongside request and dial-probe rows. The HTTPProbe record is also
+// what feeds the reachability verdicts routing filters on — the store folds
+// its classified evidence in with a leg-aware rule (only a local-leg failure
+// demotes the entry hop, any success revives it; see core.HopProbe), into the
+// same durable per-outbound view the dial sweep writes.
 //
 // Every row carries the path's phase timings and, on failure, a classified
 // phase and reason (probetrace.go, errclass.go) answering which leg failed —

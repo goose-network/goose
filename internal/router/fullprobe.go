@@ -16,9 +16,13 @@
 // Persistence is batched (RecordHTTPProbeAsync / RecordFullProbeJob). Every
 // issued attempt persists a probe row — success and failure alike — linked to
 // the job (FullProbeID/Depth); the store routes those rows to the job's own
-// result bucket, and mirrors successes into the shared probe history. Metric
-// rows stay success-only (they feed the 20000-row requests bucket); failures
-// also aggregate into the level's FailedItems.
+// result bucket, and mirrors successes into the shared probe history. Both
+// outcomes also feed the store's durable per-outbound reachability view with
+// the leg-aware rule (a success revives the entry hop; only a dns/connect
+// failure demotes it), so the sweep's results filter pool and chain selection
+// exactly like the dial sweep's. Metric rows stay success-only (they feed the
+// 20000-row requests bucket); failures also aggregate into the level's
+// FailedItems.
 package router
 
 import (

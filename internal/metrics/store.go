@@ -2,6 +2,15 @@
 // maintains a live, in-memory performance view per outbound that selectors
 // and filters read on the hot path. The DB write path is asynchronous
 // (buffered channel → batched writes) so the data path never blocks on disk.
+//
+// Every measurement the engine makes — proxied requests, TCP dial probes,
+// HTTP probe rounds and full-probe sweep attempts — lands in this one DB, and
+// the per-outbound projection the filtering sites read (the local-reachability
+// verdict and the latency/success window) is itself durable: the outbounds
+// bucket holds one record per outbound, flushed by a single batched writer and
+// seeded back into the live view at Open. So a pool's first-hop narrowing, a
+// chain's entry-hop check and the latency filter all see the same measured
+// truth, including evidence gathered before a restart.
 package metrics
 
 import (
@@ -42,9 +51,20 @@ type Store struct {
 	mu    sync.RWMutex
 	stats map[string]*statsWindow
 	// reach is the latest measured local-reachability verdict per outbound
-	// ID, derived from the recorded metric rows (see observe). Routing
-	// filters a pool's first-hop candidates by it.
+	// ID, derived from the recorded rows (see observe). Routing filters a
+	// pool's first-hop candidates by it. It is durable: every update lands
+	// in bucketOutbounds and Open seeds it back.
 	reach map[string]reachVerdict
+
+	// projDirty collects outbound IDs whose projection changed since the
+	// last flush; projLoop is the sole drainer and the sole writer of
+	// bucketOutbounds. The map is bounded by the number of outbounds
+	// (observe only ever keys on IDs the router built), so a stalled flush
+	// cannot grow it without limit.
+	projMu    sync.Mutex
+	projDirty map[string]bool
+	projStop  chan struct{}
+	projDone  chan struct{}
 
 	// async write pipeline
 	in     chan core.RequestMetric
@@ -113,6 +133,22 @@ type statsWindow struct {
 	success     int           // successes in window
 	total       int           // total in window
 	lastSuccess time.Time
+}
+
+// durableOutbound is one outbound's persisted projection in bucketOutbounds:
+// exactly the fields the filtering sites read — the local-reachability
+// verdict (reachableCandidates) and the stats window (latency filter,
+// least-latency selector). It rides the same DB as the probe rows it was
+// derived from, so a restart keeps the measured truth routing filters on.
+type durableOutbound struct {
+	ReachOK   bool                 `json:"reach_ok,omitempty"`
+	ReachAt   time.Time            `json:"reach_at,omitempty"`
+	Measured  bool                 `json:"measured,omitempty"`
+	Recent    time.Duration        `json:"recent,omitempty"`
+	Success   int                  `json:"success,omitempty"`
+	Total     int                  `json:"total,omitempty"`
+	LastSeen  time.Time            `json:"last_seen,omitempty"`
+	Samples   []core.LatencySample `json:"samples,omitempty"`
 }
 
 const (
@@ -185,6 +221,9 @@ func Open(path string) (*Store, error) {
 		probeIn:   make(chan probeWrite, probeWriteBuf),
 		probeDone: make(chan struct{}),
 		fpJobRows: map[string]int64{},
+		projDirty: map[string]bool{},
+		projStop:  make(chan struct{}),
+		projDone:  make(chan struct{}),
 	}
 	// Seed the retention counters from the existing buckets (keys only —
 	// no row decoding). A pre-cap DB may be over the limit; the first flush
@@ -203,6 +242,36 @@ func Open(path string) (*Store, error) {
 			return nil
 		})
 		s.fpRowsTotal.Store(total)
+		// Seed the live filtering view from the durable per-outbound
+		// projection: reachability verdicts and stats gathered by probe
+		// rounds and full-probe sweeps before this Open keep narrowing
+		// pools and feeding filters across the restart, until a newer
+		// measurement replaces them. A record with neither a verdict nor a
+		// stats window carries nothing the live view can use; skip it.
+		_ = tx.Bucket(bucketOutbounds).ForEach(func(k, v []byte) error {
+			var d durableOutbound
+			if json.Unmarshal(v, &d) != nil {
+				return nil
+			}
+			id := string(k)
+			if d.Measured {
+				s.reach[id] = reachVerdict{ok: d.ReachOK, at: d.ReachAt}
+			}
+			if d.Total > 0 || len(d.Samples) > 0 || d.Recent > 0 {
+				w := &statsWindow{
+					recent:      d.Recent,
+					success:     d.Success,
+					total:       d.Total,
+					lastSuccess: d.LastSeen,
+				}
+				if len(d.Samples) > windowSize {
+					d.Samples = d.Samples[len(d.Samples)-windowSize:]
+				}
+				w.samples = append(w.samples, d.Samples...)
+				s.stats[id] = w
+			}
+			return nil
+		})
 		return nil
 	})
 	// A DB left over the job/row budget (an older build, or a crash between
@@ -218,6 +287,7 @@ func Open(path string) (*Store, error) {
 	}
 	go s.loop()
 	go s.probeLoop()
+	go s.projLoop()
 	return s, nil
 }
 
@@ -330,6 +400,12 @@ func (s *Store) Close() error {
 	}
 	s.probeSendMu.Unlock()
 	<-s.probeDone
+	// The projection writer is joined last: its final flush must capture
+	// every verdict the request and probe pipelines observed before they
+	// drained, so the durable filtering view matches what the live view
+	// held at shutdown.
+	close(s.projStop)
+	<-s.projDone
 	return s.db.Close()
 }
 
@@ -367,10 +443,12 @@ func (s *Store) Record(m core.RequestMetric) error {
 // so real traffic revives an outbound a stale failed probe dropped, while a
 // handshake-level request failure never marks a server unreachable.
 //
-// HTTP probe rows (Chain[0] == core.HopProbe) are skipped entirely: they
-// measure a target THROUGH a route, so a failure may be the target's, and
-// neither the latency (target-bound, not hop-bound) nor the verdict belongs
-// to an outbound's stats.
+// HTTP probe metric rows (Chain[0] == core.HopProbe) are skipped here: the
+// verdict evidence of an HTTP probe — plain round or full-probe attempt —
+// lives on the HTTPProbe record itself (phase, reason, route), which
+// RecordHTTPProbe/RecordHTTPProbeAsync feed through observeProbe with the
+// leg-aware rule. The metric row is the display copy; deriving verdicts from
+// both would double-count the same measurement.
 func (s *Store) observe(m core.RequestMetric) {
 	if len(m.Chain) == 0 {
 		return
@@ -424,6 +502,110 @@ func (s *Store) observe(m core.RequestMetric) {
 		}
 		s.mu.Unlock()
 	}
+	// Every row touched the stats window, so the durable projection of this
+	// outbound needs a flush even when the verdict did not change.
+	s.markProjectionDirty(id)
+}
+
+// observeProbe derives the local-reachability verdict an HTTP probe record
+// evidences — a plain probe round's result or one full-probe sweep attempt —
+// and folds it into the same live view (and durable projection) the dial
+// probes and request rows feed. This is what lets every filtering site
+// (a pool's first-hop narrowing, a chain's entry-hop check, an upstream
+// route's relay candidates) use full-probe and probe results, not just the
+// TCP dial sweep.
+//
+// The rule is leg-aware, preserving the reason HopProbe metric rows stay out
+// of observe: an HTTP probe can fail for the TARGET's sake while the route
+// is fine, so only evidence about the local→first-hop leg moves the verdict:
+//
+//   - a success proves the whole path proxied, so the entry hop — the only
+//     server the local network dialed — is reachable;
+//   - a failure demotes the entry hop only when its classified phase and
+//     reason name the local leg itself (dns/connect with a network reason);
+//     a proxy-handshake, TLS, headers or body failure says nothing about
+//     local reachability, and neither does a config or scheduling failure
+//     (route_invalid, route_unavailable, canceled, round_budget).
+//
+// Deeper hops of a successful path ride the tunnel, so their LOCAL
+// reachability is not what the row measured — only the entry hop's verdict
+// moves, exactly the hop reachableCandidates keys a chain member on.
+func (s *Store) observeProbe(p core.HTTPProbe) {
+	id, ok, measured := probeReachEvidence(p)
+	if !measured {
+		return
+	}
+	s.mu.Lock()
+	if prev, seen := s.reach[id]; !seen || !p.StartedAt.Before(prev.at) {
+		s.reach[id] = reachVerdict{ok: ok, at: p.StartedAt}
+	}
+	s.mu.Unlock()
+	s.markProjectionDirty(id)
+}
+
+// probeReachEvidence extracts the verdict one HTTP probe record carries:
+// the outbound whose local reachability it measured, the verdict, and
+// whether the row evidences one at all. The phase/reason slugs matched here
+// are the stable classification vocabulary (router's errclass.go, documented
+// on core.HTTPProbe); only the typed local-leg failures demote, so an opaque
+// stack's unattributable failure never drops a healthy route.
+func probeReachEvidence(p core.HTTPProbe) (id string, ok bool, measured bool) {
+	if p.FullProbeID != "" {
+		// A full-probe attempt's route is the hop-join ("a>b>c"); the first
+		// segment is the entry hop the local network dialed.
+		id = p.Route
+		if i := strings.IndexByte(id, '>'); i >= 0 {
+			id = id[:i]
+		}
+	} else {
+		switch {
+		case strings.HasPrefix(p.Route, "outbound:"):
+			id = strings.TrimPrefix(p.Route, "outbound:")
+		case strings.HasPrefix(p.Route, "pool:"), strings.HasPrefix(p.Route, "chain:"):
+			// The member the route's dial actually rode (last attempt wins
+			// on a failover); empty when the route failed before a pick.
+			id = p.DialVia
+		case p.Route == "direct", p.Route == "":
+			// The engine's own stack toward the target: no outbound measured.
+			return "", false, false
+		default:
+			// A bare reference resolves pool-first, so prefer the member the
+			// dial named; a bare id with a colon is a route reference, not an
+			// outbound id.
+			id = p.DialVia
+			if id == "" {
+				id = p.Route
+			}
+			if strings.Contains(id, ":") {
+				return "", false, false
+			}
+		}
+	}
+	if id == "" || id == "direct" || id == core.HopLocal || id == core.HopProbe {
+		return "", false, false
+	}
+	if p.Success {
+		return id, true, true
+	}
+	if p.Phase != "dns" && p.Phase != "connect" {
+		return "", false, false
+	}
+	switch p.Reason {
+	case "dns_timeout", "dns_nxdomain", "dns_failure",
+		"connect_refused", "connect_timeout", "connect_unreachable":
+		return id, false, true
+	}
+	return "", false, false
+}
+
+// markProjectionDirty flags an outbound's durable projection for the next
+// projLoop flush. Called after the live views changed; the flush snapshots
+// whatever the live view holds then, so a burst of updates coalesces into
+// one write of the newest state.
+func (s *Store) markProjectionDirty(id string) {
+	s.projMu.Lock()
+	s.projDirty[id] = true
+	s.projMu.Unlock()
 }
 
 // Reachability returns the latest measured verdict for dialing an outbound's
@@ -578,6 +760,94 @@ func (s *Store) RecentExitChecks(n int, outboundID string) ([]core.ExitCheck, er
 	return out, err
 }
 
+// projLoop flushes the durable per-outbound projection: every second (and
+// once more at Close) it snapshots the live stats/reach views of the
+// outbounds marked dirty since the last flush and writes them to
+// bucketOutbounds in one transaction. One writer, one record per outbound —
+// the write rate is bounded by the outbound count, not the request rate, so
+// a 10000 rps full-probe sweep costs at most one small transaction per second
+// here. Close signals projStop after both row pipelines have drained, so the
+// final flush captures every verdict they observed.
+func (s *Store) projLoop() {
+	defer close(s.projDone)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+			s.flushProjection()
+		case <-s.projStop:
+			s.flushProjection()
+			return
+		}
+	}
+}
+
+// flushProjection drains the dirty set and persists each outbound's current
+// projection. The dirty set is swapped out under projMu before the snapshot,
+// so an observe landing mid-flush marks the NEXT pass — its update is newer
+// than the snapshot and must not be lost. A failed commit re-marks the IDs
+// (an update that arrived meanwhile already did) so the next tick retries.
+func (s *Store) flushProjection() {
+	s.projMu.Lock()
+	if len(s.projDirty) == 0 {
+		s.projMu.Unlock()
+		return
+	}
+	dirty := s.projDirty
+	s.projDirty = make(map[string]bool, len(dirty))
+	s.projMu.Unlock()
+
+	type record struct {
+		id  string
+		val []byte
+	}
+	records := make([]record, 0, len(dirty))
+	for id := range dirty {
+		d := durableOutbound{}
+		s.mu.RLock()
+		v, measured := s.reach[id]
+		w := s.stats[id]
+		s.mu.RUnlock()
+		if measured {
+			d.Measured, d.ReachOK, d.ReachAt = true, v.ok, v.at
+		}
+		if w != nil {
+			w.mu.Lock()
+			d.Recent, d.Success, d.Total, d.LastSeen = w.recent, w.success, w.total, w.lastSuccess
+			d.Samples = append(d.Samples, w.samples...)
+			w.mu.Unlock()
+		}
+		if !d.Measured && d.Total == 0 && len(d.Samples) == 0 && d.Recent == 0 {
+			continue // nothing durable to say about this outbound (yet)
+		}
+		val, err := json.Marshal(d)
+		if err != nil {
+			continue
+		}
+		records = append(records, record{id: id, val: val})
+	}
+	if len(records) == 0 {
+		return
+	}
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketOutbounds)
+		for _, r := range records {
+			if err := b.Put([]byte(r.id), r.val); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		s.projMu.Lock()
+		for _, r := range records {
+			s.projDirty[r.id] = true
+		}
+		s.projMu.Unlock()
+	}
+}
+
 // RecordHTTPProbe durably stores one HTTP probe result. Like exit-IP checks,
 // plain probe rounds run at human cadence, so a synchronous single-key write
 // is appropriate — there is no hot data path to protect, and callers (and
@@ -585,6 +855,7 @@ func (s *Store) RecentExitChecks(n int, outboundID string) ([]core.ExitCheck, er
 // full active probing sweep, which can issue thousands of rows per second,
 // uses RecordHTTPProbeAsync instead.
 func (s *Store) RecordHTTPProbe(p core.HTTPProbe) error {
+	s.observeProbe(p)
 	if s.closed.Load() {
 		return errors.New("metrics: store closed")
 	}
@@ -629,6 +900,10 @@ func (s *Store) RecordHTTPProbe(p core.HTTPProbe) error {
 // concurrently with Close (probeSendMu + probeClosed); a row offered after
 // Close, or when the buffer is full, is dropped rather than blocking.
 func (s *Store) RecordHTTPProbeAsync(p core.HTTPProbe) error {
+	// The verdict lands synchronously even though the row is batched: at
+	// 10000 attempts/s the sweep's depth-1 evidence is what routing narrows
+	// first hops on, and it must not wait behind a disk flush.
+	s.observeProbe(p)
 	return s.enqueueProbe(probeWrite{probe: &p})
 }
 
