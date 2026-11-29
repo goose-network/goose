@@ -106,24 +106,25 @@ func TestSetProviderOutboundsMultiPool(t *testing.T) {
 		}
 	}
 
-	// Refresh replaces the set everywhere at once.
+	// Refresh merges the new set everywhere at once; the dropped p1-b is
+	// retained (a refetch never deletes the old fetched servers).
 	s.SetProviderOutbounds("p1", specs("p1-a", "p1-c"))
 	for _, poolID := range []string{"fast", "fallback"} {
 		pool, _ := s.Pool(poolID)
-		if want := []string{"p1-a", "p1-c"}; !reflect.DeepEqual(poolIDs(pool), want) {
+		if want := []string{"p1-a", "p1-b", "p1-c"}; !reflect.DeepEqual(poolIDs(pool), want) {
 			t.Fatalf("pool %q after refresh = %v, want %v", poolID, poolIDs(pool), want)
 		}
 	}
 
 	// Edit pool_ids down to just "fast": fallback must go away (nothing
-	// else feeds it) and fast must keep the full set.
+	// else feeds it) and fast must keep the full set (including retained).
 	s.SetProvider(&ProviderSpec{ID: "p1", Provider: "x", PoolIDs: []string{"fast"}})
 	s.SetProviderOutbounds("p1", specs("p1-a", "p1-c"))
 	if _, ok := s.Pool("fallback"); ok {
 		t.Fatal("fallback pool should be deleted once nothing feeds it")
 	}
 	pool, _ := s.Pool("fast")
-	if want := []string{"p1-a", "p1-c"}; !reflect.DeepEqual(poolIDs(pool), want) {
+	if want := []string{"p1-a", "p1-b", "p1-c"}; !reflect.DeepEqual(poolIDs(pool), want) {
 		t.Fatalf("fast = %v, want %v", poolIDs(pool), want)
 	}
 }

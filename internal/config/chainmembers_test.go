@@ -75,8 +75,9 @@ func TestProviderPollPreservesChainIDs(t *testing.T) {
 	if p.Selector.Type != "leastlatency" || len(p.Filters) != 1 {
 		t.Fatalf("provider poll dropped operator tuning: %+v", p)
 	}
-	if !reflect.DeepEqual(p.OutboundIDs, []string{"srv-b"}) {
-		t.Fatalf("provider membership = %v, want [srv-b]", p.OutboundIDs)
+	// srv-a dropped from the fetch is retained alongside the new srv-b.
+	if want := []string{"srv-a", "srv-b"}; !reflect.DeepEqual(poolIDs(p), want) {
+		t.Fatalf("provider membership = %v, want %v", poolIDs(p), want)
 	}
 }
 

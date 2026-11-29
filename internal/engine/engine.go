@@ -128,7 +128,12 @@ func New(cfg *config.Store) (*Engine, error) {
 	// layer-3/4 stack dialer so plugins route their own connections through the
 	// configured network stack (Router.StackDialer) — including the data-path
 	// dials of the outbounds they emit, which never ride the provider upstream.
-	e.providers = provider.New(cfg, rtr, rtr)
+	// The metrics store is the reachability source the provider manager's
+	// expiry sweep reads: a retained (dropped-from-fetch) server still
+	// measured reachable is exempt from the 1-month expiry, so real traffic
+	// or probes keep a working server alive even when its provider's list no
+	// longer advertises it.
+	e.providers = provider.New(cfg, rtr, rtr, ms)
 	e.api.SetProviderStatusSource(e.providers)
 	if err := e.providers.Start(); err != nil {
 		log.Printf("engine: provider start: %v", err)

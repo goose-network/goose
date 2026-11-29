@@ -38,6 +38,13 @@ import (
 // or absent.
 const pollInterval = 2 * time.Minute
 
+// expireInterval is how often the manager sweeps expired provider-fetched
+// outbounds (Store.ExpireProviderOutbounds). A refetch retains dropped servers
+// for config.ProviderOutboundRetention; this cadence only bounds how soon
+// after the window an expired server is actually removed, so an hour is ample
+// against a 30-day window.
+const expireInterval = time.Hour
+
 // PollInterval exposes the periodic re-poll cadence for cross-package
 // invariants (the router's full-probe settling tail must keep its quiet
 // window longer than this, or an inter-poll lull reads as a settled fleet).
@@ -59,9 +66,24 @@ type Manager struct {
 	// can stand in or omit it.
 	stack stackSource
 
+	// reach supplies the latest measured local-reachability verdict the
+	// expiry sweep reads (config.ReachabilitySource), so a retained server
+	// still measured reachable is never expired. The engine wires the metrics
+	// store in; nil decides expiry on fetch absence alone.
+	reach config.ReachabilitySource
+
 	cancel  context.CancelFunc
 	mu      sync.Mutex
 	running []specCancel // running provider goroutines + the specs they came from
+
+	// closeOnce guards the one-time shutdown (cancel + expiry-sweep join) so
+	// concurrent or repeated Close calls are safe; mu still guards running.
+	closeOnce sync.Once
+
+	// expireStop closes to end the expiry sweep goroutine; expireDone closes
+	// when that goroutine has exited, so Close joins it.
+	expireStop chan struct{}
+	expireDone chan struct{}
 
 	// statusMu guards the per-provider observability view below. It is a
 	// separate lock from mu so Status (frequent, UI-polled) never contends
@@ -82,13 +104,18 @@ type stackSource interface {
 // upstream proxy; the stack source (also the router) supplies the engine
 // stack dialer injected into every provider. Either may be nil when nothing
 // needs resolving (the corresponding dialer is then simply never injected).
+// reach supplies the reachability verdicts the expiry sweep exempts still-
+// reachable retained servers by; nil expires on fetch absence alone.
 // It does not start polling; call Start.
-func New(cfg *config.Store, upstream upstreamSource, stack stackSource) *Manager {
+func New(cfg *config.Store, upstream upstreamSource, stack stackSource, reach config.ReachabilitySource) *Manager {
 	return &Manager{
-		cfg:      cfg,
-		upstream: upstream,
-		stack:    stack,
-		status:   map[string]*ProviderStatus{},
+		cfg:        cfg,
+		upstream:   upstream,
+		stack:      stack,
+		reach:      reach,
+		status:     map[string]*ProviderStatus{},
+		expireStop: make(chan struct{}),
+		expireDone: make(chan struct{}),
 	}
 }
 
@@ -114,7 +141,30 @@ func (m *Manager) Start() error {
 	// version for ANY mutation (inbounds, pools, ...), so this runs on every
 	// admin edit; diffing by spec keeps it cheap and idempotent.
 	go m.watch(ctx, m.cfg.Subscribe())
+
+	// Sweep expired provider-fetched outbounds: a refetch retains dropped
+	// servers, and this removes the ones past their retention window.
+	go m.expireLoop()
 	return nil
+}
+
+// expireLoop periodically removes provider-fetched outbounds that have been
+// absent from their provider's fetches for longer than the retention window
+// (and are not still measured reachable). It exits when Close stops it.
+func (m *Manager) expireLoop() {
+	defer close(m.expireDone)
+	ticker := time.NewTicker(expireInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.expireStop:
+			return
+		case <-ticker.C:
+			if removed := m.cfg.ExpireProviderOutbounds(time.Now(), m.reach); len(removed) > 0 {
+				log.Printf("provider: expired %d retained outbound(s) past the %s retention window", len(removed), config.ProviderOutboundRetention)
+			}
+		}
+	}
 }
 
 // watch diffs the running provider set against the config on each version
@@ -320,12 +370,22 @@ func (m *Manager) poll(ctx context.Context, spec *config.ProviderSpec, prov pub.
 	m.cfg.SetProviderOutbounds(spec.ID, specs)
 }
 
-// Close stops all provider goroutines. It is idempotent.
+// Close stops all provider goroutines and the expiry sweep. It is idempotent
+// and safe to call concurrently.
 func (m *Manager) Close() error {
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
-	}
+	m.closeOnce.Do(func() {
+		started := m.cancel != nil
+		if m.cancel != nil {
+			m.cancel()
+		}
+		// Signal the expiry sweep to stop and join it, so a Close never leaves
+		// it writing into the store after teardown. The sweep only runs when
+		// Start was called; without Start there is nothing to join.
+		close(m.expireStop)
+		if started {
+			<-m.expireDone
+		}
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, sc := range m.running {

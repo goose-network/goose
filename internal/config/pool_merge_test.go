@@ -41,12 +41,14 @@ func TestSetProviderOutboundsSharedPool(t *testing.T) {
 		t.Fatalf("shared pool = %v, want %v", got, want)
 	}
 
-	// p1 refreshes with a changed set: p1-b gone, p1-c in; p2-a stays.
+	// p1 refreshes with a changed set: p1-c in, p1-b dropped from the fetch
+	// but RETAINED (a refetch never deletes the old fetched servers); p2-a
+	// stays.
 	s.SetProviderOutbounds("p1", specs("p1-a", "p1-c"))
 	pool, _ = s.Pool("default")
 	got = append([]string(nil), pool.OutboundIDs...)
 	sort.Strings(got)
-	want = []string{"p1-a", "p1-c", "p2-a"}
+	want = []string{"p1-a", "p1-b", "p1-c", "p2-a"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("refreshed shared pool = %v, want %v", got, want)
 	}
@@ -57,7 +59,7 @@ func TestSetProviderOutboundsSharedPool(t *testing.T) {
 	pool, _ = s.Pool("default")
 	got = append([]string(nil), pool.OutboundIDs...)
 	sort.Strings(got)
-	want = []string{"p1-a", "p1-c"}
+	want = []string{"p1-a", "p1-b", "p1-c"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("pool after p2 moved away = %v, want %v", got, want)
 	}
@@ -68,10 +70,10 @@ func TestSetProviderOutboundsSharedPool(t *testing.T) {
 		t.Fatalf("other pool = %v", pool.OutboundIDs)
 	}
 
-	// A stale outbound owned by p1 but removed from the store (e.g. an ID
-	// taken over by another provider) must not be resurrected into the pool.
-	if _, ok := s.Outbound("p1-b"); ok {
-		t.Fatal("p1-b should have been removed from the store")
+	// The dropped p1-b is retained in the store (not deleted on refetch); it
+	// leaves only via the retention expiry sweep, not a subsequent poll.
+	if _, ok := s.Outbound("p1-b"); !ok {
+		t.Fatal("p1-b should be retained after dropping out of the fetch")
 	}
 }
 
@@ -115,13 +117,15 @@ func TestSetProviderOutboundsKeepsOperatorPool(t *testing.T) {
 		t.Fatal("operator pool deleted when the provider moved to another pool")
 	}
 
-	// A provider-managed pool is still cleaned up when unfed: "default" and
-	// "moved" were built by the provider, so they must be gone now.
+	// "default" is now unfed and cleaned up; "moved" carries the fresh p1
+	// plus the retained p1-a (dropped from the fetch, not deleted).
 	if _, ok := s.Pool("default"); ok {
 		t.Fatal("unfed provider pool survived")
 	}
-	if pool, ok := s.Pool("moved"); !ok || len(pool.OutboundIDs) != 1 {
-		t.Fatalf("moved pool = %+v ok=%v", pool, ok)
+	if pool, ok := s.Pool("moved"); !ok {
+		t.Fatalf("moved pool missing ok=%v", ok)
+	} else if want := []string{"p1", "p1-a"}; !reflect.DeepEqual(poolIDs(pool), want) {
+		t.Fatalf("moved pool = %v, want %v", poolIDs(pool), want)
 	}
 
 	// Deleting the provider must keep the operator pool (it still

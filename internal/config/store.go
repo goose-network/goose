@@ -417,6 +417,17 @@ type ChainSpec struct {
 // somewhere routable.
 const DefaultPoolID = "default"
 
+// ProviderOutboundRetention is how long a provider-fetched proxy server is
+// kept after it drops out of its provider's fetches. A refetch does NOT
+// delete servers missing from the latest list: they are retained — still
+// built, still probe-able, still resolvable — and expire only once they have
+// been absent from fetches for this long ("expired after 1 month"). While
+// retained they keep being probed like any outbound, so a server that comes
+// back (in a fetch, or measured reachable) survives; one that stays gone —
+// always probe-failed or unprobed — is swept after the window. See
+// Store.ExpireProviderOutbounds.
+const ProviderOutboundRetention = 30 * 24 * time.Hour
+
 // ProviderSpec configures a dynamic outbound provider: a plugin that sources
 // its own proxy server configs and feeds them into managed pools. The engine
 // instantiates the provider from (Provider, Config), polls Outbounds, and
@@ -531,10 +542,18 @@ type Store struct {
 	chains    map[string]*ChainSpec
 	providers map[string]*ProviderSpec
 	// managedOutbounds records outbound IDs owned by a provider, so
-	// SetProviderOutbounds can replace a provider's full set atomically
-	// (adding new, removing stale) without touching user-configured static
+	// SetProviderOutbounds can merge a provider's fetch atomically (adding
+	// new, retaining dropped) without touching user-configured static
 	// outbounds. Keyed by provider ID.
 	managedOutbounds map[string]map[string]struct{}
+	// managedSeen records, per provider-fetched outbound ID, the last time it
+	// appeared in one of its provider's fetches. A server present in a fetch
+	// is refreshed to now; one that drops out keeps its frozen stamp. The
+	// expiry sweep (ExpireProviderOutbounds) uses it to retain dropped servers
+	// for ProviderOutboundRetention instead of deleting them on refetch.
+	// Keyed by outbound ID (globally unique). Not persisted: managed outbounds
+	// are regenerated from provider specs on restart.
+	managedSeen map[string]time.Time
 	// managedPools records pool IDs a provider feeds (created or adopted by
 	// SetProviderOutbounds). It scopes SetProviderOutbounds' rebuild/delete
 	// pool here is rebuilt from provider output and deleted when unfed. A
@@ -597,6 +616,7 @@ func NewStore() *Store {
 		chains:           map[string]*ChainSpec{},
 		providers:        map[string]*ProviderSpec{},
 		managedOutbounds: map[string]map[string]struct{}{},
+		managedSeen:      map[string]time.Time{},
 		managedPools:     map[string]struct{}{},
 	}
 }
@@ -670,6 +690,11 @@ func (s *Store) Outbound(id string) (*OutboundSpec, bool) {
 func (s *Store) SetOutbound(o *OutboundSpec) {
 	s.mu.Lock()
 	s.outbounds[o.ID] = o
+	// An operator write takes the ID over from any provider: drop the
+	// ownership + retention stamp so a later fetch of the same ID by the
+	// provider does not silently re-claim the operator's spec, and the expiry
+	// sweep never touches an operator-owned outbound.
+	s.releaseManagedIDLocked(o.ID)
 	s.bumpLocked()
 	s.mu.Unlock()
 }
@@ -680,8 +705,24 @@ func (s *Store) DeleteOutbound(id string) bool {
 		return false
 	}
 	delete(s.outbounds, id)
+	s.releaseManagedIDLocked(id)
 	s.bumpLocked()
 	return true
+}
+
+// releaseManagedIDLocked drops id from every provider's owned set and its
+// retention stamp, for when the operator takes an ID over (SetOutbound) or
+// removes it outright (DeleteOutbound). Caller holds s.mu.
+func (s *Store) releaseManagedIDLocked(id string) {
+	for provID, owned := range s.managedOutbounds {
+		if _, ok := owned[id]; ok {
+			delete(owned, id)
+			if len(owned) == 0 {
+				delete(s.managedOutbounds, provID)
+			}
+		}
+	}
+	delete(s.managedSeen, id)
 }
 
 // --- Pools ---
@@ -841,22 +882,25 @@ func (s *Store) providerFeedsPoolLocked(poolID string) bool {
 	return false
 }
 
-// SetProviderOutbounds replaces the full set of outbounds owned by providerID
-// with specs, and (re)builds every managed pool the provider feeds to
-// reference them. This is the "get proxy server config from plugin into
-// pool" seam: the engine calls it with the result of Provider.Outbounds. It
-// bumps the config version exactly once so the router rebuilds with the new
-// pools.
+// SetProviderOutbounds merges the set of outbounds owned by providerID with
+// specs, and (re)builds every managed pool the provider feeds to reference
+// them. This is the "get proxy server config from plugin into pool" seam: the
+// engine calls it with the result of Provider.Outbounds. It bumps the config
+// version exactly once so the router rebuilds with the new pools.
 //
 // The provider's pools are its spec's effective pool IDs (multi-pool): the
 // whole outbound set lands in EACH pool, merged with every other provider
 // targeting the same pool. Outbounds whose IDs already exist (from any
 // source) are overwritten; the provider takes ownership of the given IDs.
-// Previously-owned IDs not present in specs are removed (but only if still
-// owned by this provider, so a user re-claiming an ID by hand is respected).
-// Pools are created if missing. Pools the provider used to feed but no
-// longer does (its pool list was edited) are rebuilt without it — or deleted
-// when nothing else feeds them.
+//
+// Previously-owned IDs not present in specs are RETAINED, not deleted: a
+// refetch must not drop the old fetched servers (a transient list churn would
+// otherwise drain a working pool). Each retained server keeps its last-seen
+// stamp and stays in the pool; Store.ExpireProviderOutbounds removes it only
+// after ProviderOutboundRetention of going unseen/unreachable. Pools are
+// created if missing. Pools the provider used to feed but no longer does (its
+// pool list was edited) are rebuilt without it — or deleted when nothing else
+// feeds them.
 func (s *Store) SetProviderOutbounds(providerID string, specs []*OutboundSpec) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -873,18 +917,22 @@ func (s *Store) SetProviderOutbounds(providerID string, specs []*OutboundSpec) {
 
 	prev := s.managedOutbounds[providerID]
 	next := make(map[string]struct{}, len(specs))
+	now := time.Now()
 
-	// add/update each spec
+	// add/update each spec; a server present in this fetch is seen fresh.
 	for _, spec := range specs {
 		s.outbounds[spec.ID] = spec
 		next[spec.ID] = struct{}{}
+		s.managedSeen[spec.ID] = now
 	}
-	// remove stale outbounds previously owned by this provider
+	// Retain previously-owned outbounds absent from this fetch instead of
+	// deleting them. They keep their frozen last-seen stamp and remain in the
+	// owned set (and thus the pool) until the expiry sweep removes them.
 	for id := range prev {
 		if _, keep := next[id]; keep {
 			continue
 		}
-		delete(s.outbounds, id)
+		next[id] = struct{}{}
 	}
 	s.managedOutbounds[providerID] = next
 
@@ -991,8 +1039,88 @@ func (s *Store) rebuildProviderPoolLocked(poolID string) {
 func (s *Store) clearManagedLocked(providerID string) {
 	for id := range s.managedOutbounds[providerID] {
 		delete(s.outbounds, id)
+		delete(s.managedSeen, id)
 	}
 	delete(s.managedOutbounds, providerID)
+}
+
+// ReachabilitySource supplies the latest measured local-reachability verdict
+// for an outbound, the same view routing filters on. metrics.Store implements
+// it (Reachability); the expiry sweep reads it so a server still measured
+// reachable is never expired. nil disables the reachability exemption (every
+// retained server then expires purely on its fetch absence).
+type ReachabilitySource interface {
+	Reachability(id string) (ok bool, at time.Time, measured bool)
+}
+
+// ExpireProviderOutbounds sweeps provider-fetched outbounds and removes those
+// that have expired: absent from their provider's fetches for longer than
+// ProviderOutboundRetention AND not currently measured reachable. A refetch
+// retains dropped servers (SetProviderOutbounds), so this is the only place a
+// retained server is finally removed — the "expire after 1 month" rule. It
+// returns the removed IDs and bumps the config version once (only when
+// something was removed) so the router rebuilds without them.
+//
+// A server still measured reachable (reach.ok) is exempt regardless of age:
+// real traffic or a probe proves it works, so it must not be expired even if
+// the provider's list no longer advertises it. reach may be nil, in which
+// case expiry is decided on fetch absence alone.
+func (s *Store) ExpireProviderOutbounds(now time.Time, reach ReachabilitySource) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoff := now.Add(-ProviderOutboundRetention)
+	var removed []string
+	fedPools := map[string]struct{}{}
+	for providerID, owned := range s.managedOutbounds {
+		for id := range owned {
+			seen, ok := s.managedSeen[id]
+			if !ok || !seen.Before(cutoff) {
+				// No stamp (should not happen for a fetched server) or still
+				// within the retention window: keep it.
+				continue
+			}
+			if reach != nil {
+				if reachable, _, measured := reach.Reachability(id); measured && reachable {
+					continue
+				}
+			}
+			// Expired: drop the server, its ownership, and its stamp.
+			delete(s.outbounds, id)
+			delete(owned, id)
+			delete(s.managedSeen, id)
+			removed = append(removed, id)
+		}
+		if len(owned) == 0 {
+			delete(s.managedOutbounds, providerID)
+		}
+		// Rebuild every pool this provider feeds so the removed servers leave
+		// the membership; an unfed managed pool is dropped below.
+		if spec, ok := s.providers[providerID]; ok {
+			for _, poolID := range spec.EffectivePoolIDs() {
+				fedPools[poolID] = struct{}{}
+			}
+		}
+	}
+	if len(removed) == 0 {
+		return nil
+	}
+	for poolID := range fedPools {
+		s.rebuildProviderPoolLocked(poolID)
+	}
+	// Drop any provider-managed pool left unfed by the sweep (mirrors
+	// SetProviderOutbounds' unfed-pool cleanup); operator pools are untouched.
+	for poolID := range s.managedPools {
+		if _, fed := fedPools[poolID]; fed {
+			continue
+		}
+		if !s.providerFeedsPoolLocked(poolID) {
+			delete(s.pools, poolID)
+			delete(s.managedPools, poolID)
+		}
+	}
+	s.bumpLocked()
+	return removed
 }
 
 // --- change subscription ---

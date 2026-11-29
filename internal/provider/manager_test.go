@@ -78,7 +78,7 @@ func TestManagerMergesProviderOutboundsIntoPool(t *testing.T) {
 		{ID: "fake-b", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:2"}},
 	})
 
-	mgr := New(store, nil, nil)
+	mgr := New(store, nil, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -98,7 +98,9 @@ func TestManagerMergesProviderOutboundsIntoPool(t *testing.T) {
 		t.Fatal("managed outbound fake-a not in store")
 	}
 
-	// Refresh: drop one, add one, and signal Watch.
+	// Refresh: drop one, add one, and signal Watch. The dropped server is
+	// RETAINED (a refetch must not delete the old fetched servers immediately);
+	// it expires only via the retention sweep, not on the refresh itself.
 	fp.set([]pub.OutboundConfig{
 		{ID: "fake-a", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:1"}},
 		{ID: "fake-c", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:3"}},
@@ -110,17 +112,17 @@ func TestManagerMergesProviderOutboundsIntoPool(t *testing.T) {
 		if !ok {
 			return false
 		}
-		// expect fake-a + fake-c, fake-b removed
-		if len(pool.OutboundIDs) != 2 {
+		// expect fake-a + fake-c fresh, fake-b retained
+		if len(pool.OutboundIDs) != 3 {
 			return false
 		}
 		_, hasB := store.Outbound("fake-b")
 		_, hasC := store.Outbound("fake-c")
-		return !hasB && hasC
-	}, 2*time.Second, "refresh updates pool and removes stale outbound")
+		return hasB && hasC
+	}, 2*time.Second, "refresh adds new outbound and retains the dropped one")
 
-	if _, ok := store.Outbound("fake-b"); ok {
-		t.Fatal("stale managed outbound fake-b should have been removed")
+	if _, ok := store.Outbound("fake-b"); !ok {
+		t.Fatal("dropped managed outbound fake-b must be retained on refetch, not deleted")
 	}
 }
 
@@ -142,7 +144,7 @@ func TestManagerDefaultsToDefaultPool(t *testing.T) {
 		{ID: "def-a", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:21"}},
 	})
 
-	mgr := New(store, nil, nil)
+	mgr := New(store, nil, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -178,7 +180,7 @@ func TestManagerKeepsPoolOnProviderError(t *testing.T) {
 		Config:   map[string]any{},
 	})
 
-	mgr := New(store, nil, nil)
+	mgr := New(store, nil, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -214,7 +216,7 @@ func (errSentinel) Error() string { return "fake provider error" }
 func TestManagerReconcilesOnConfigChange(t *testing.T) {
 	store := config.NewStore()
 
-	mgr := New(store, nil, nil)
+	mgr := New(store, nil, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -241,8 +243,9 @@ func TestManagerReconcilesOnConfigChange(t *testing.T) {
 		return ok && len(pool.OutboundIDs) == 1
 	}, 2*time.Second, "late-created provider starts and fills its pool")
 
-	// Changing the spec config restarts the provider under the same id:
-	// the new outbound set replaces the old one.
+	// Changing the spec config restarts the provider under the same id: the
+	// new outbound set is fetched, and the previously fetched servers are
+	// retained (a refetch never deletes the old ones immediately).
 	fp.set([]pub.OutboundConfig{
 		{ID: "late-b", Protocol: "socks5", Config: map[string]any{"address": "127.0.0.1:12"}},
 	})
@@ -255,13 +258,13 @@ func TestManagerReconcilesOnConfigChange(t *testing.T) {
 
 	waitFor(t, func() bool {
 		pool, ok := store.Pool("pool-late")
-		if !ok || len(pool.OutboundIDs) != 1 {
+		if !ok || len(pool.OutboundIDs) != 2 {
 			return false
 		}
 		_, hasA := store.Outbound("late-a")
 		_, hasB := store.Outbound("late-b")
-		return !hasA && hasB
-	}, 2*time.Second, "changed spec restarts provider with new outbounds")
+		return hasA && hasB
+	}, 2*time.Second, "changed spec restarts provider; new outbounds merge, old retained")
 
 	// Deleting the spec stops the poll loop and drops the managed pool.
 	store.DeleteProvider("late")
@@ -325,7 +328,7 @@ func TestManagerInjectsUpstreamDialer(t *testing.T) {
 	store.SetProvider(spec)
 
 	up := &fakeUpstreamSource{}
-	mgr := New(store, up, nil)
+	mgr := New(store, up, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -419,7 +422,7 @@ func TestManagerInjectsStackDialer(t *testing.T) {
 	}
 	store.SetProvider(spec)
 
-	mgr := New(store, nil, fakeStackSource{})
+	mgr := New(store, nil, fakeStackSource{}, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -473,7 +476,7 @@ func TestManagerCallsProviderCloseOnStop(t *testing.T) {
 		Config:   map[string]any{},
 	})
 
-	mgr := New(store, nil, nil)
+	mgr := New(store, nil, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -556,7 +559,7 @@ func TestManagerStatusView(t *testing.T) {
 		Config:   map[string]any{},
 	})
 
-	mgr := New(store, nil, nil)
+	mgr := New(store, nil, nil, nil)
 	if err := mgr.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -655,5 +658,49 @@ func TestManagerStatusView(t *testing.T) {
 	}
 	if stopped.Plugin != nil {
 		t.Errorf("stopped snapshot still carries a live plugin report: %+v", stopped.Plugin)
+	}
+}
+
+// TestManagerCloseLifecycle pins the shutdown edges around the expiry sweep:
+// Close without Start must not block (there is no sweep goroutine to join),
+// and repeated or concurrent Close after Start must be safe — the one-time
+// shutdown must not double-close the sweep's stop channel.
+func TestManagerCloseLifecycle(t *testing.T) {
+	// Never started: Close has nothing to join and must return promptly.
+	m := New(config.NewStore(), nil, nil, nil)
+	done := make(chan struct{})
+	go func() {
+		_ = m.Close()
+		_ = m.Close() // idempotent
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close without Start blocked")
+	}
+
+	// Started: concurrent Closers race on the one-time shutdown; exactly one
+	// closes expireStop, all must return.
+	m2 := New(config.NewStore(), nil, nil, nil)
+	if err := m2.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := m2.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
+	}
+	finished := make(chan struct{})
+	go func() { wg.Wait(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent Close blocked")
 	}
 }
