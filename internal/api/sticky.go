@@ -33,7 +33,29 @@ func validateInboundSession(in *config.Inbound) error {
 	return errors.New("session requires a pool route: set policy.pool_id or a per-user policy.pool_id override")
 }
 
-// inboundSticky godoc
+// inboundSticky dispatches /api/inbounds/{id}/sticky: GET views the bindings,
+// DELETE releases one. The username for DELETE rides a query parameter
+// (?user=), not a path segment, because usernames may contain "/". Each
+// method is its own annotated handler below — swag merges multiple godoc
+// blocks above ONE function into every method's operation (the repo-wide
+// quirk visible on inbounds/fullProbeItem), so per-method handlers keep the
+// spec's summaries, params and responses accurate.
+func (s *Server) inboundSticky(w http.ResponseWriter, r *http.Request, id string) {
+	if s.sticky == nil {
+		writeJSON(w, errResponse{"sticky sessions unavailable"}, http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		s.inboundStickyView(w, r, id)
+	case http.MethodDelete:
+		s.inboundStickyRelease(w, r, id)
+	default:
+		writeJSON(w, errResponse{"method not allowed"}, http.StatusMethodNotAllowed)
+	}
+}
+
+// viewSticky godoc
 //
 //	@Summary      View sticky-session bindings
 //	@Description  Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.
@@ -43,9 +65,17 @@ func validateInboundSession(in *config.Inbound) error {
 //	@Success      200 {object} core.StickyView
 //	@Failure      401 {object} errResponse
 //	@Failure      404 {object} errResponse
+//	@Failure      405 {object} errResponse
 //	@Failure      503 {object} errResponse
 //	@Router       /api/inbounds/{id}/sticky [get]
-//
+func (s *Server) inboundStickyView(w http.ResponseWriter, r *http.Request, id string) {
+	if v, ok := s.sticky.StickySessions(id); ok {
+		writeJSON(w, v, http.StatusOK)
+	} else {
+		writeJSON(w, errResponse{"not found"}, http.StatusNotFound)
+	}
+}
+
 // releaseSticky godoc
 //
 //	@Summary      Release a sticky-session binding
@@ -57,30 +87,14 @@ func validateInboundSession(in *config.Inbound) error {
 //	@Success      204 "No content"
 //	@Failure      401 {object} errResponse
 //	@Failure      404 {object} errResponse
+//	@Failure      405 {object} errResponse
 //	@Failure      503 {object} errResponse
 //	@Router       /api/inbounds/{id}/sticky [delete]
-func (s *Server) inboundSticky(w http.ResponseWriter, r *http.Request, id string) {
-	if s.sticky == nil {
-		writeJSON(w, errResponse{"sticky sessions unavailable"}, http.StatusServiceUnavailable)
+func (s *Server) inboundStickyRelease(w http.ResponseWriter, r *http.Request, id string) {
+	user := r.URL.Query().Get("user")
+	if err := s.sticky.ReleaseSticky(id, user); err != nil {
+		writeJSON(w, errResponse{err.Error()}, http.StatusNotFound)
 		return
 	}
-	switch r.Method {
-	case http.MethodGet:
-		if v, ok := s.sticky.StickySessions(id); ok {
-			writeJSON(w, v, http.StatusOK)
-		} else {
-			writeJSON(w, errResponse{"not found"}, http.StatusNotFound)
-		}
-	case http.MethodDelete:
-		// The username rides a query parameter, not a path segment:
-		// usernames may contain "/", which a subpath would mis-split.
-		user := r.URL.Query().Get("user")
-		if err := s.sticky.ReleaseSticky(id, user); err != nil {
-			writeJSON(w, errResponse{err.Error()}, http.StatusNotFound)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	default:
-		writeJSON(w, errResponse{"method not allowed"}, http.StatusMethodNotAllowed)
-	}
+	w.WriteHeader(http.StatusNoContent)
 }

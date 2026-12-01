@@ -793,16 +793,14 @@
         },
         "/api/inbounds/{id}/sticky": {
             "get": {
-                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.\nDrops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
+                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.",
                 "produces": [
-                    "application/json",
                     "application/json"
                 ],
                 "tags": [
-                    "inbounds",
                     "inbounds"
                 ],
-                "summary": "Release a sticky-session binding",
+                "summary": "View sticky-session bindings",
                 "parameters": [
                     {
                         "type": "string",
@@ -810,19 +808,6 @@
                         "name": "id",
                         "in": "path",
                         "required": true
-                    },
-                    {
-                        "type": "string",
-                        "description": "Inbound id",
-                        "name": "id",
-                        "in": "path",
-                        "required": true
-                    },
-                    {
-                        "type": "string",
-                        "description": "Username whose binding to release (empty = the no-auth scope)",
-                        "name": "user",
-                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -832,9 +817,6 @@
                             "$ref": "#/definitions/core.StickyView"
                         }
                     },
-                    "204": {
-                        "description": "No content"
-                    },
                     "401": {
                         "description": "Unauthorized",
                         "schema": {
@@ -843,6 +825,12 @@
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    },
+                    "405": {
+                        "description": "Method Not Allowed",
                         "schema": {
                             "$ref": "#/definitions/api.errResponse"
                         }
@@ -856,24 +844,15 @@
                 }
             },
             "delete": {
-                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.\nDrops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
+                "description": "Drops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
                 "produces": [
-                    "application/json",
                     "application/json"
                 ],
                 "tags": [
-                    "inbounds",
                     "inbounds"
                 ],
                 "summary": "Release a sticky-session binding",
                 "parameters": [
-                    {
-                        "type": "string",
-                        "description": "Inbound id",
-                        "name": "id",
-                        "in": "path",
-                        "required": true
-                    },
                     {
                         "type": "string",
                         "description": "Inbound id",
@@ -889,12 +868,6 @@
                     }
                 ],
                 "responses": {
-                    "200": {
-                        "description": "OK",
-                        "schema": {
-                            "$ref": "#/definitions/core.StickyView"
-                        }
-                    },
                     "204": {
                         "description": "No content"
                     },
@@ -906,6 +879,12 @@
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    },
+                    "405": {
+                        "description": "Method Not Allowed",
                         "schema": {
                             "$ref": "#/definitions/api.errResponse"
                         }
