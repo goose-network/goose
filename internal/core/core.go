@@ -175,6 +175,52 @@ type RequestMetric struct {
 // exactly those rows.
 const HopLocal = "local"
 
+// SessionAssignment is the durable record of one sticky-session binding: an
+// authenticated scope (one inbound user, or a whole no-auth inbound) sticks
+// to one outbound of its pool until the operator rebinds it or the outbound
+// leaves the pool. At rebuild the router pins the scope's route to this one
+// member, so every request of the scope rides the same proxy — and, with
+// exclusive distribution, no other scope may ride that proxy. Assignments
+// persist across restarts (metrics bucketSessions), which is what keeps a
+// fingerprint-browser profile's exit IP stable for the lifetime of its
+// account.
+type SessionAssignment struct {
+	// Scope identifies the sticky session: the inbound id for a no-auth
+	// listener, or inboundID + "/" + username for an authenticated user.
+	Scope string `json:"scope"`
+	// InboundID is the listener the scope belongs to.
+	InboundID string `json:"inboundID"`
+	// User is the authenticated username, empty for a no-auth scope.
+	User string `json:"user,omitempty"`
+	// OutboundID is the pool member this scope sticks to.
+	OutboundID string `json:"outboundID"`
+	// AssignedAt is when the binding was first made (or last remapped).
+	AssignedAt time.Time `json:"assignedAt"`
+}
+
+// SessionScope builds the assignment key for an inbound + user pair: the
+// username qualifies the inbound so the same username on two listeners is
+// two independent sessions, and a no-auth listener is one shared scope.
+func SessionScope(inboundID, user string) string {
+	if user == "" {
+		return inboundID
+	}
+	return inboundID + "/" + user
+}
+
+// StickyView is the read model of one inbound's sticky-session state: the
+// durable bindings plus the scopes that hold no assignment this rebuild.
+// The router builds it (StickySessions) and the admin API serves it.
+type StickyView struct {
+	InboundID   string              `json:"inboundID"`
+	Exclusive   bool                `json:"exclusive"`
+	Assignments []SessionAssignment `json:"assignments"`
+	// Unassigned lists the usernames whose requests fail closed (exclusive
+	// pool exhausted, or the pool route unresolved). The empty string names
+	// the no-auth scope of a userless inbound.
+	Unassigned []string `json:"unassigned"`
+}
+
 // ExitCheck is the persisted record of one exit-IP check: the public IP
 // observed when the engine dialed an exit-IP site through one outbound. A
 // proxy's connect address is not its exit address, and the exit can vary by

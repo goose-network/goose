@@ -1,0 +1,86 @@
+// Sticky-session admin surface: view an inbound's per-user proxy bindings
+// and release one so the distributor re-places it. The distribution itself
+// lives in the router (internal/router/sticky.go); bindings are durable
+// (metrics bucketSessions) and survive restarts.
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"github.com/goose-network/goose/internal/config"
+)
+
+// validateInboundSession enforces the session spec's shape at write time:
+// sticky distribution needs a pool to distribute — the inbound's own
+// pool_id, or at least one per-user pool_id override. A session on an
+// inbound whose routes are all chains/outbound pins/nothing would bind no
+// scope at all, which is a config mistake, not a feature. (Reference
+// existence is deliberately not checked here — same as the rest of the
+// inbound policy: the router fails closed per scope on a missing pool.)
+func validateInboundSession(in *config.Inbound) error {
+	if in.Session == nil {
+		return nil
+	}
+	if in.Policy.PoolID != "" {
+		return nil
+	}
+	for _, u := range in.Users {
+		if u.Policy != nil && u.Policy.PoolID != "" {
+			return nil
+		}
+	}
+	return errors.New("session requires a pool route: set policy.pool_id or a per-user policy.pool_id override")
+}
+
+// inboundSticky godoc
+//
+//	@Summary      View sticky-session bindings
+//	@Description  Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.
+//	@Tags         inbounds
+//	@Produce      json
+//	@Param        id path string true "Inbound id"
+//	@Success      200 {object} core.StickyView
+//	@Failure      401 {object} errResponse
+//	@Failure      404 {object} errResponse
+//	@Failure      503 {object} errResponse
+//	@Router       /api/inbounds/{id}/sticky [get]
+//
+// releaseSticky godoc
+//
+//	@Summary      Release a sticky-session binding
+//	@Description  Drops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.
+//	@Tags         inbounds
+//	@Produce      json
+//	@Param        id path string true "Inbound id"
+//	@Param        user query string false "Username whose binding to release (empty = the no-auth scope)"
+//	@Success      204 "No content"
+//	@Failure      401 {object} errResponse
+//	@Failure      404 {object} errResponse
+//	@Failure      503 {object} errResponse
+//	@Router       /api/inbounds/{id}/sticky [delete]
+func (s *Server) inboundSticky(w http.ResponseWriter, r *http.Request, id string) {
+	if s.sticky == nil {
+		writeJSON(w, errResponse{"sticky sessions unavailable"}, http.StatusServiceUnavailable)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		if v, ok := s.sticky.StickySessions(id); ok {
+			writeJSON(w, v, http.StatusOK)
+		} else {
+			writeJSON(w, errResponse{"not found"}, http.StatusNotFound)
+		}
+	case http.MethodDelete:
+		// The username rides a query parameter, not a path segment:
+		// usernames may contain "/", which a subpath would mis-split.
+		user := r.URL.Query().Get("user")
+		if err := s.sticky.ReleaseSticky(id, user); err != nil {
+			writeJSON(w, errResponse{err.Error()}, http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		writeJSON(w, errResponse{"method not allowed"}, http.StatusMethodNotAllowed)
+	}
+}

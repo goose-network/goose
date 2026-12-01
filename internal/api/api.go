@@ -76,6 +76,15 @@ type probeRunner interface {
 	RunHTTPProbes(ctx context.Context, spec core.HTTPProbeSpec) ([]core.HTTPProbe, error)
 }
 
+// stickySource serves and releases an inbound's sticky-session bindings
+// (the router implements it). ReleaseSticky re-runs the distribution
+// immediately, so the released scope lands on a different free member when
+// one exists.
+type stickySource interface {
+	StickySessions(inboundID string) (core.StickyView, bool)
+	ReleaseSticky(inboundID, user string) error
+}
+
 // Server is the admin API server.
 type Server struct {
 	cfg    *config.Store
@@ -85,6 +94,7 @@ type Server struct {
 	probes probeRunner
 	full   fullProbeRunner
 	pstats providerStatusSource
+	sticky stickySource
 
 	// writeMu serializes validate+commit across every config-writing
 	// handler. The store locks each getter/setter individually, so the
@@ -122,6 +132,10 @@ func (s *Server) SetProbeRunner(p probeRunner) { s.probes = p }
 // provider Manager). Optional: without it, GET /api/providers/status reports
 // an empty list.
 func (s *Server) SetProviderStatusSource(p providerStatusSource) { s.pstats = p }
+
+// SetStickySource wires the sticky-session view/release seam (the router).
+// Optional: without it, the /api/inbounds/{id}/sticky endpoints report 503.
+func (s *Server) SetStickySource(p stickySource) { s.sticky = p }
 
 // Handler returns the HTTP handler (for embedding in a custom server).
 func (s *Server) Handler() http.Handler { return s.mux }
@@ -403,6 +417,14 @@ func (s *Server) validateEngine(e config.Engine) error {
 //	@Router       /api/inbounds/{id} [delete]
 func (s *Server) inbounds(w http.ResponseWriter, r *http.Request) {
 	id := resourceID(r.URL.Path, "/api/inbounds")
+	// Sticky-session subresource: /api/inbounds/{id}/sticky. Same
+	// CutSuffix dispatch as the full-probe item handler; the username for
+	// DELETE rides a query parameter (?user=), not a path segment, because
+	// usernames may contain "/".
+	if rest, ok := strings.CutSuffix(id, "/sticky"); ok && rest != "" {
+		s.inboundSticky(w, r, rest)
+		return
+	}
 	switch {
 	case r.Method == http.MethodGet && id == "":
 		writeListJSON(w, s.cfg.Inbounds())
@@ -432,6 +454,10 @@ func (s *Server) inbounds(w http.ResponseWriter, r *http.Request) {
 		}
 		if in.ID == "" {
 			writeJSON(w, errResponse{"missing id"}, http.StatusBadRequest)
+			return
+		}
+		if err := validateInboundSession(&in); err != nil {
+			writeJSON(w, errResponse{err.Error()}, http.StatusBadRequest)
 			return
 		}
 		s.cfg.SetInbound(&in)

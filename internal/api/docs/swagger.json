@@ -791,6 +791,134 @@
                 }
             }
         },
+        "/api/inbounds/{id}/sticky": {
+            "get": {
+                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.\nDrops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
+                "produces": [
+                    "application/json",
+                    "application/json"
+                ],
+                "tags": [
+                    "inbounds",
+                    "inbounds"
+                ],
+                "summary": "Release a sticky-session binding",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Inbound id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Inbound id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Username whose binding to release (empty = the no-auth scope)",
+                        "name": "user",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/core.StickyView"
+                        }
+                    },
+                    "204": {
+                        "description": "No content"
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.\nDrops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
+                "produces": [
+                    "application/json",
+                    "application/json"
+                ],
+                "tags": [
+                    "inbounds",
+                    "inbounds"
+                ],
+                "summary": "Release a sticky-session binding",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Inbound id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Inbound id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Username whose binding to release (empty = the no-auth scope)",
+                        "name": "user",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/core.StickyView"
+                        }
+                    },
+                    "204": {
+                        "description": "No content"
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    },
+                    "503": {
+                        "description": "Service Unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/api.errResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/metrics": {
             "get": {
                 "description": "Returns up to n recent outbound metric rows, newest first, each carrying the path that produced it: a proxied request's chain, or a reachability probe row whose chain starts with \"local\" (the engine's own network dialing an outbound's server). Failed rows carry a reason slug classifying the failure (dns_timeout, connect_refused, proxy_auth, proxy_timeout, tunnel_unavailable, tls_handshake, tls_cert, header_timeout, body_timeout, timeout, reset_eof, unknown, ...) alongside the full error string; rows recorded before classification existed have none. Rows recorded by an engine that observes the path also carry \"path\": the network path the request actually took, as an adjacency list. Node ids are \"local\" (the engine host), \"proxy:\u003coutboundID\u003e\" for each proxy server dialed (\"proxy:\u003coutboundID\u003e#\u003cn\u003e\" for the n-th failover attempt), \"server:\u003chost:port\u003e\" — kind \"proxy\", no outboundID — for a server reached with no outbound behind it (an upstream route resolving to direct), and \"target\" (the destination). A proxy node's address carries its addressSource: \"socket\" for the peer read off the connection the leg itself produced, \"configured\" for the address the config claims (a proxy may sit in front of it); a server whose dial failed keeps the configured one. Edges are the observed legs with their own outcome and, on failure, phase and reason. \"observed\" is true on every leg an engine recorded — false is reserved for a producer outside the engine that synthesizes a path from configuration; \"collapsed\" marks a chained hop that threw the previous tunnel away and re-dialed from the engine host; a leg that was not separately timed omits \"duration\" entirely (the key is absent — it never serializes as 0), which is not the same as instantaneous. Graph-level honesty: \"partial\" means legs may be missing (a plugin dialed where the engine could not see) and \"dropped\" counts the nodes a cap cut. Per-attempt edges appear only where a pool failover loop actually runs — an outbound's upstream_proxy pool route, or a probe's pool route; chain-layer dispatch, which most request rows ride, picks one member per layer and does not fail over. The \"path\" key is absent on rows an engine that predates path observation recorded. n defaults to 100; values above 10000 are capped; invalid values fall back to the default.",
@@ -2709,6 +2837,14 @@
                     "description": "\"http\" | \"socks5\"",
                     "type": "string"
                 },
+                "session": {
+                    "description": "Session turns the inbound's pool route into a per-user sticky-session\ndistributor: each authenticated user is assigned one outbound of the\npool and every request of that user rides it, so one listener port can\nfront many accounts (e.g. fingerprint-browser profiles) with distinct,\nstable exit proxies. Zero value (nil) keeps plain pool selection.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/config.SessionSpec"
+                        }
+                    ]
+                },
                 "users": {
                     "description": "empty =\u003e no auth",
                     "type": "array",
@@ -2872,6 +3008,15 @@
                 "type": {
                     "description": "Type is \"random\", \"roundrobin\", \"sticky\", \"leastlatency\".",
                     "type": "string"
+                }
+            }
+        },
+        "config.SessionSpec": {
+            "type": "object",
+            "properties": {
+                "exclusive": {
+                    "description": "Exclusive isolates the users from each other: an outbound assigned to\none user of this inbound is removed from every other user's candidate\nset, so user2 can never ride user1's proxy — not even when user1's\nproxy is down (user2's requests fail instead of leaking onto it).\nAssignments are one-to-one: when users outnumber pool members, the\nextra users get no route and their requests fail closed rather than\nshare. Default false.",
+                    "type": "boolean"
                 }
             }
         },
@@ -3531,6 +3676,55 @@
                 },
                 "user": {
                     "type": "string"
+                }
+            }
+        },
+        "core.SessionAssignment": {
+            "type": "object",
+            "properties": {
+                "assignedAt": {
+                    "description": "AssignedAt is when the binding was first made (or last remapped).",
+                    "type": "string"
+                },
+                "inboundID": {
+                    "description": "InboundID is the listener the scope belongs to.",
+                    "type": "string"
+                },
+                "outboundID": {
+                    "description": "OutboundID is the pool member this scope sticks to.",
+                    "type": "string"
+                },
+                "scope": {
+                    "description": "Scope identifies the sticky session: the inbound id for a no-auth\nlistener, or inboundID + \"/\" + username for an authenticated user.",
+                    "type": "string"
+                },
+                "user": {
+                    "description": "User is the authenticated username, empty for a no-auth scope.",
+                    "type": "string"
+                }
+            }
+        },
+        "core.StickyView": {
+            "type": "object",
+            "properties": {
+                "assignments": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/core.SessionAssignment"
+                    }
+                },
+                "exclusive": {
+                    "type": "boolean"
+                },
+                "inboundID": {
+                    "type": "string"
+                },
+                "unassigned": {
+                    "description": "Unassigned lists the usernames whose requests fail closed (exclusive\npool exhausted, or the pool route unresolved). The empty string names\nthe no-auth scope of a userless inbound.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },

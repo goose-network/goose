@@ -199,6 +199,40 @@ own filters + selector) or a single outbound server, pinned for that hop —
 so a chain can mix pool hops and fixed servers. When a layer id matches
 both a pool and an outbound, the pool wins.
 
+**Sticky sessions (`session`).** An inbound whose policy routes through a
+pool may declare a `SessionSpec`, turning the pool into a per-user
+distributor: every user whose effective route is that pool (including users
+with no policy of their own, and per-user pool overrides) is bound to ONE
+member, and the no-auth scope of a userless listener is bound the same way.
+The mechanism is rebuild-time pinning, not a runtime selector: the
+allocator (`router/sticky.go`) runs inside rebuild, keeps every still-valid
+persisted binding, places unassigned scopes on the free members with jump
+consistent hash (sorted scopes + sorted filter-admissible candidates →
+deterministic), and
+replaces each participating route with a single-member pinned chain — the
+same shape an explicit `outbound_id` resolves to. Dispatch is unchanged;
+isolation is structural because the route literally contains only the
+user's proxy. Bindings persist in the metrics store (`sessions` bucket) and
+are seeded at router construction, so they survive provider-poll rebuilds
+and engine restarts. `exclusive: true` makes the distribution one-to-one:
+assigned members (and explicit operator pins that are pool members) are
+removed from the free set, and a scope that finds no free member gets a
+deny route — its requests fail closed with the session reason instead of
+leaking onto another user's proxy. Reassignment triggers are exactly two:
+the member leaves the pool, or the operator releases the binding
+(`DELETE /api/inbounds/{id}/sticky?user=`). A measured-unreachable assigned
+proxy does NOT reassign — the pinned route fails at the layer-0
+reachability gate, preserving the account's exit identity. The same holds
+for a member that turns filter-excluded (e.g. latency past the operator's
+max): the pin stays and fails closed at dispatch; only NEW placements draw
+from the filter-admissible candidate set, so an assigned scope's pin always
+passes its own filters. Users with a
+resolved `chain_id` or `outbound_id` route are static by the operator's own
+choice and are left alone; a user whose route resolves to nothing on a
+sticky inbound fails closed rather than falling through to the shared
+route. `GET /api/inbounds/{id}/sticky` serves the live view (bindings +
+unassigned users) through the router seam.
+
 ## Dynamic providers
 
 A *provider* is a plugin that sources its own proxy servers and feeds them

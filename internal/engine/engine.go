@@ -110,6 +110,7 @@ func New(cfg *config.Store) (*Engine, error) {
 	e.api.SetExitRunner(e.exitChecks)
 	e.api.SetProbeRunner(rtr)
 	e.api.SetFullProbeRunner(rtr)
+	e.api.SetStickySource(rtr)
 
 	// initial reconcile of listeners
 	e.reconcile()
@@ -259,6 +260,9 @@ func inboundSignature(in *config.Inbound) string {
 		fmt.Fprintf(&b, "%s=%s:%s|", u.Username, u.Password, userChain(u.Policy))
 	}
 	fmt.Fprintf(&b, "chain=%s;outbound=%s;pool=%s;filters=%s", in.Policy.ChainID, in.Policy.OutboundID, in.Policy.PoolID, policyFilters(in.Policy.Filters))
+	if in.Session != nil {
+		fmt.Fprintf(&b, ";session=exclusive:%t", in.Session.Exclusive)
+	}
 	return b.String()
 }
 

@@ -46,6 +46,18 @@ type Router struct {
 	chains    map[string]core.Chain
 	// policy resolution: inboundID + user -> chainID
 	policy policyResolver
+	// sessions is the live sticky-session assignment view (scope → binding),
+	// seeded from the metrics store at New and kept in sync with it by the
+	// rebuild allocator (sticky.go). Guarded by mu. The allocator turns each
+	// binding into a single-member pinned route at rebuild; exclusive
+	// distribution makes the pinning one-to-one, so no two users of an
+	// inbound ever share a proxy.
+	sessions map[string]core.SessionAssignment
+	// releaseAvoid remembers, per scope, the member a ReleaseSticky just
+	// dropped, so the immediate re-allocation prefers a different free
+	// member (best effort — cleared by the rebuild that consumes it).
+	// Guarded by mu.
+	releaseAvoid map[string]string
 	// fallback is the long-lived selector used when an inbound has no
 	// configured chain (or the chain is missing). It is shared across all
 	// such requests so its round-robin counter advances per request instead
@@ -110,6 +122,15 @@ type inboundPolicy struct {
 	// the user's filters replace the inbound's). Present for every user
 	// with a policy, possibly nil — nil defers to route at dispatch.
 	userRoutes map[string]core.Chain
+	// stickyDenied lists the users of a sticky-session inbound that hold no
+	// assignment this rebuild (exclusive distribution exhausted the pool,
+	// or the pool is not built). Their routes fail closed; the list feeds
+	// the API's session view so an operator can see who is unassigned.
+	stickyDenied []string
+	// sticky/exclusive mirror the inbound's SessionSpec for the session view
+	// and ReleaseSticky (sticky.go).
+	sticky    bool
+	exclusive bool
 }
 
 // builtPool is a pool with its filters + selector materialized.
@@ -136,6 +157,12 @@ func New(cfg *config.Store, ms *metrics.Store, stk stack.Stack) *Router {
 		copyBufPool:    sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }},
 	}
 	r.persistFullProbeFn = r.persistFullProbe
+	// Seed the sticky-session bindings from durable state BEFORE the first
+	// rebuild, so the allocator keeps every persisted pin (restart-stable
+	// exit IPs) instead of re-placing users on a fresh engine.
+	if ms != nil {
+		r.sessions = ms.SessionAssignments()
+	}
 	r.rebuild()
 	return r
 }
@@ -184,6 +211,9 @@ func (r *Router) rebuild() {
 	// existence checks.)
 	pools := r.cfg.Pools()
 	chains := r.cfg.Chains()
+	// Inbounds feed two passes now (policy resolution + sticky-session
+	// distribution), so they join the snapshot set.
+	inbounds := r.cfg.Inbounds()
 
 	// build outbounds
 	old := r.outbounds
@@ -312,7 +342,7 @@ func (r *Router) rebuild() {
 	r.attachChainMembersLocked(pools, chainSpecs)
 	// build policy resolver
 	r.policy = policyResolver{inbounds: map[string]*inboundPolicy{}}
-	for _, in := range r.cfg.Inbounds() {
+	for _, in := range inbounds {
 		ip := &inboundPolicy{
 			route:      r.resolveRoute(in.Policy),
 			userRoutes: map[string]core.Chain{},
@@ -330,6 +360,11 @@ func (r *Router) rebuild() {
 		}
 		r.policy.inbounds[in.ID] = ip
 	}
+	// Sticky-session distribution: pins each pool-routed user of a
+	// session inbound to one pool member (sticky.go). Runs after the policy
+	// pass so it can replace participating routes with pins/deny chains,
+	// and before the prober reconcile so a rebuild is one coherent epoch.
+	r.reconcileSessionsLocked(inbounds)
 	// Wire the reachability prober to the engine's probe config: running
 	// iff Engine.Probes.Enabled, re-parameterized when its cadence changes.
 	r.reconcileProberLocked()
@@ -678,6 +713,11 @@ func (r *Router) dialLayers(ctx context.Context, layers []snapshottedLayer, meta
 	for i, sl := range layers {
 		pool := sl.pool
 		if len(pool) == 0 {
+			// A sticky scope with no assignment carries a deny route: name
+			// the session reason instead of the generic empty-pool error.
+			if err := stickyDeny(sl.selector); err != nil {
+				return nil, chainIDs, err
+			}
 			return nil, chainIDs, fmt.Errorf("router: layer %d empty pool", i)
 		}
 		if i == 0 {
@@ -725,6 +765,9 @@ func (r *Router) dialLayersExpanding(ctx context.Context, layers []snapshottedLa
 		sl := layers[i]
 		pool := sl.pool
 		if len(pool) == 0 {
+			if err := stickyDeny(sl.selector); err != nil {
+				return nil, chainIDs, err
+			}
 			return nil, chainIDs, fmt.Errorf("router: layer %d empty pool", i)
 		}
 		if !selectedAny {

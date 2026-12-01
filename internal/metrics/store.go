@@ -34,6 +34,7 @@ var (
 	bucketProbes        = []byte("probes")
 	bucketFullProbes    = []byte("fullprobes")
 	bucketFullProbeRows = []byte("fullproberows")
+	bucketSessions      = []byte("sessions")
 )
 
 // ErrClosed is returned by the synchronous record paths after Close.
@@ -196,7 +197,7 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("metrics: open %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketRequests, bucketOutbounds, bucketExitChecks, bucketProbes, bucketFullProbes, bucketFullProbeRows} {
+		for _, b := range [][]byte{bucketRequests, bucketOutbounds, bucketExitChecks, bucketProbes, bucketFullProbes, bucketFullProbeRows, bucketSessions} {
 			if _, e := tx.CreateBucketIfNotExists(b); e != nil {
 				return e
 			}
@@ -758,6 +759,57 @@ func (s *Store) RecentExitChecks(n int, outboundID string) ([]core.ExitCheck, er
 		return nil
 	})
 	return out, err
+}
+
+// RecordSession durably upserts one sticky-session binding (scope →
+// outbound). Like RecordExitCheck, this is a synchronous single-key write:
+// bindings change at config/rebuild cadence (a user added, a pool member
+// gone), never per request, so there is no hot data path to protect. The
+// router seeds its live assignment view from SessionAssignments at startup
+// and keeps it in sync as it allocates, so a restart resumes every user on
+// the same proxy.
+func (s *Store) RecordSession(a core.SessionAssignment) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	val, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketSessions).Put([]byte(a.Scope), val)
+	})
+}
+
+// DeleteSession removes one sticky-session binding by scope. Deleting an
+// absent scope is a no-op (nil), so a release sweep can call it blindly.
+func (s *Store) DeleteSession(scope string) error {
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketSessions).Delete([]byte(scope))
+	})
+}
+
+// SessionAssignments returns every durable sticky-session binding keyed by
+// scope. A closed or unreadable store yields an empty map: the router then
+// allocates fresh bindings rather than failing to route.
+func (s *Store) SessionAssignments() map[string]core.SessionAssignment {
+	out := map[string]core.SessionAssignment{}
+	if s.closed.Load() {
+		return out
+	}
+	_ = s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketSessions).ForEach(func(k, v []byte) error {
+			var a core.SessionAssignment
+			if json.Unmarshal(v, &a) == nil && a.Scope != "" {
+				out[string(k)] = a
+			}
+			return nil
+		})
+	})
+	return out
 }
 
 // projLoop flushes the durable per-outbound projection: every second (and

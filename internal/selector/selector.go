@@ -157,6 +157,14 @@ func contains(pool []core.Outbound, o core.Outbound) bool {
 // a uint64 key uniformly across n buckets with minimal movement when n
 // changes.
 func jumpHash(key string, n int) int {
+	return JumpHash(key, n)
+}
+
+// JumpHash is jumpHash exported for the router's sticky-session allocator,
+// which places each inbound user on a distinct outbound of a pool with the
+// same consistent, minimal-reshuffle placement the sticky selector uses.
+// n must be >= 1.
+func JumpHash(key string, n int) int {
 	h := fnv.New64a()
 	h.Write([]byte(key))
 	k := int64(h.Sum64())

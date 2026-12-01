@@ -178,6 +178,61 @@ tunnel-core picks the exit server per connection, so no single address
 describes the exit) keeps running underneath but is deliberately not emitted
 as an outbound of its own.
 
+### Sticky sessions: one port, many accounts, isolated exits
+
+An inbound carrying several user/pass pairs can distribute its pool across
+the users **one proxy per user**, with each user's traffic pinned to its own
+exit — the fingerprint-browser multi-account shape, where user2 must never
+appear to come from user1's IP. Declare a `session` on the inbound (its
+policy must route through a pool):
+
+```json
+"inbounds": [
+  {
+    "id": "accounts",
+    "protocol": "socks5",
+    "listen": "127.0.0.1:3567",
+    "users": [
+      { "username": "user1", "password": "pass1" },
+      { "username": "user2", "password": "pass2" }
+    ],
+    "policy": { "pool_id": "fleet" },
+    "session": { "exclusive": true }
+  }
+]
+```
+
+Semantics:
+
+- **Sticky.** Each user is bound to one pool member and every request rides
+  it. Bindings are durable (metrics DB): they survive config rebuilds —
+  provider polls included — and engine restarts, so an account keeps its
+  exit IP for its lifetime. Placement is deterministic (jump consistent
+  hash over the free members).
+- **Exclusive.** With `"exclusive": true` the binding is one-to-one: a
+  member assigned to one user is removed from every other user's candidate
+  set. When users outnumber pool members, the extra users get **no route**
+  and their requests fail closed (HTTP 502 / SOCKS5 failure) rather than
+  share a proxy. A user whose assigned proxy is measured unreachable also
+  fails closed — the engine never silently switches an account's exit IP.
+  Without `exclusive`, users still stick but may share members.
+- **Reassignment** happens only when the assigned member leaves the pool
+  (or the operator releases the binding). A member that turns
+  filter-excluded or measured unreachable keeps its pin and fails closed —
+  the exit IP never silently changes. New placements draw only from
+  members the pool's and the user's filters admit. Users with an explicit
+  `outbound_id` / `chain_id` policy are static by choice and keep their
+  route; under exclusive distribution an explicit `outbound_id` pin also
+  reserves that member from the distributed free set.
+
+Admin surface:
+
+- `GET /api/inbounds/{id}/sticky` — the live view: bindings (scope, user,
+  outbound, assigned-at) plus `unassigned` users whose requests fail closed.
+- `DELETE /api/inbounds/{id}/sticky?user=user1` — release one binding; the
+  distributor immediately re-places the user on a different free member
+  when one exists (omit `user` for a no-auth inbound's shared scope).
+
 ### Routed provider fetches (`upstream_proxy`)
 
 A provider's own URL fetches — the subscription download, the Psiphon
