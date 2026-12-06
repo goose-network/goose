@@ -58,6 +58,11 @@ type Router struct {
 	// member (best effort — cleared by the rebuild that consumes it).
 	// Guarded by mu.
 	releaseAvoid map[string]string
+	// pacing holds each inbound's live anti-scraping traffic shaping
+	// (pacing.go), keyed by inbound ID; gates inside are keyed by exit
+	// outbound ID. Reconciled by rebuild, preserved across rebuilds when
+	// the spec is unchanged. Guarded by mu.
+	pacing map[string]*inboundPacer
 	// fallback is the long-lived selector used when an inbound has no
 	// configured chain (or the chain is missing). It is shared across all
 	// such requests so its round-robin counter advances per request instead
@@ -152,6 +157,7 @@ func New(cfg *config.Store, ms *metrics.Store, stk stack.Stack) *Router {
 		pools:          map[string]*builtPool{},
 		chains:         map[string]core.Chain{},
 		fallback:       &fallbackSelector{},
+		pacing:         map[string]*inboundPacer{},
 		fleetChangedAt: time.Now(),
 		shutdown:       make(chan struct{}),
 		copyBufPool:    sync.Pool{New: func() any { b := make([]byte, 32*1024); return &b }},
@@ -365,6 +371,11 @@ func (r *Router) rebuild() {
 	// pass so it can replace participating routes with pins/deny chains,
 	// and before the prober reconcile so a rebuild is one coherent epoch.
 	r.reconcileSessionsLocked(inbounds)
+	// Anti-scraping pacing: reconcile each inbound's traffic-shaping gates
+	// (pacing.go) from the same epoch snapshot, keeping live gate state when
+	// the spec is unchanged. After the outbounds pass so gate pruning sees
+	// the new fleet.
+	r.reconcilePacingLocked(inbounds)
 	// Wire the reachability prober to the engine's probe config: running
 	// iff Engine.Probes.Enabled, re-parameterized when its cadence changes.
 	r.reconcileProberLocked()
@@ -825,6 +836,11 @@ func (r *Router) dialLayersExpanding(ctx context.Context, layers []snapshottedLa
 func (r *Router) dialHops(ctx context.Context, hops []core.Outbound, meta core.Metadata) (net.Conn, []string, error) {
 	chainIDs := make([]string, 0, len(hops))
 	var conn net.Conn
+	// releasePacing holds the anti-scraping concurrency slot admitted for the
+	// final hop (nil when the inbound declares no pacing). It is released on
+	// any error here, and otherwise handed to the returned conn's wrapper so
+	// Bridge's Close fires it when the transfer ends.
+	var releasePacing func()
 	for i, h := range hops {
 		chainIDs = append(chainIDs, h.ID())
 
@@ -867,10 +883,29 @@ func (r *Router) dialHops(ctx context.Context, hops []core.Outbound, meta core.M
 			target: target,
 		}
 
+		// Anti-scraping pacing gate, only for the FINAL hop toward the actual
+		// target and only for real inbound traffic (meta.InboundID is set by
+		// the listeners alone — probe/full-probe/exit-check/upstream metas
+		// leave it empty and ride unpaced). The slot is held through the dial
+		// and the bridged transfer; a wait or dial failure releases it here.
+		if i == len(hops)-1 && meta.InboundID != "" {
+			rel, perr := r.acquirePacing(ctx, meta.InboundID, h.ID())
+			if perr != nil {
+				if conn != nil {
+					conn.Close()
+				}
+				return nil, chainIDs, fmt.Errorf("router: layer %d pacing %s: %w", i, h.ID(), perr)
+			}
+			releasePacing = rel
+		}
+
 		dialed, err, consumed := r.dialOutbound(ctx, h, conn, meta, legs)
 		if err != nil {
 			if conn != nil {
 				conn.Close()
+			}
+			if releasePacing != nil {
+				releasePacing()
 			}
 			return nil, chainIDs, fmt.Errorf("router: layer %d dial %s: %w", i, h.ID(), err)
 		}
@@ -882,7 +917,15 @@ func (r *Router) dialHops(ctx context.Context, hops []core.Outbound, meta core.M
 		conn = dialed
 	}
 	if conn == nil {
+		if releasePacing != nil {
+			releasePacing()
+		}
 		return nil, chainIDs, errors.New("router: empty chain")
+	}
+	if releasePacing != nil {
+		// The slot now lives and dies with the upstream connection: Bridge's
+		// deferred Close (or the idle timer) releases it.
+		conn = &pacedConn{Conn: conn, release: releasePacing}
 	}
 	return conn, chainIDs, nil
 }

@@ -65,6 +65,12 @@ const (
 	reasonCanceled       = "canceled"
 	reasonRoundBudget    = "round_budget"
 	reasonBadRequest     = "bad_request"
+	// reasonPacing* name refusals by an inbound's anti-scraping gate
+	// (pacing.go): the request waited on a concurrency slot / rate token /
+	// Gaussian delay and its context ended first. No leg of the path was
+	// involved — the last-hop dial never started.
+	reasonPacingCanceled = "pacing_canceled"
+	reasonPacingTimeout  = "pacing_timeout"
 	reasonUnknown        = "unknown"
 )
 
@@ -120,12 +126,23 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		}
 	}
 
-	// 1. Explicit cancellation (the round or the server shut down).
+	// 1. Anti-scraping pacing refusals: the inbound's gate (concurrency slot,
+	// rate token, Gaussian delay) ended the request before the last-hop dial.
+	// Checked before the generic cancellation/timeout rules because the
+	// pacing errors WRAP the context error those rules match.
+	if errors.Is(err, errPacingCanceled) {
+		return "", reasonPacingCanceled
+	}
+	if errors.Is(err, errPacingTimeout) {
+		return "", reasonPacingTimeout
+	}
+
+	// 2. Explicit cancellation (the round or the server shut down).
 	if errors.Is(err, context.Canceled) {
 		return stagePhase(), reasonCanceled
 	}
 
-	// 2. First-hop DNS.
+	// 3. First-hop DNS.
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		switch {
@@ -138,7 +155,7 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		}
 	}
 
-	// 3. TLS with the target. Certificate problems first: they can ride
+	// 4. TLS with the target. Certificate problems first: they can ride
 	// inside a RecordHeaderError.
 	var (
 		unknownAuth x509.UnknownAuthorityError
@@ -155,7 +172,7 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		return phaseTLS, reasonTLSHandshake
 	}
 
-	// 4. Socket-level failures on the local→proxy connect.
+	// 5. Socket-level failures on the local→proxy connect.
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		switch errno {
@@ -170,7 +187,7 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		}
 	}
 
-	// 5. Timeouts. The stage says which deadline was being waited on; the
+	// 6. Timeouts. The stage says which deadline was being waited on; the
 	// trace disambiguates a Do timeout between the legs.
 	if isTimeoutErr(err) {
 		switch {
@@ -193,12 +210,12 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		}
 	}
 
-	// 6. The connection dropped mid-flight.
+	// 7. The connection dropped mid-flight.
 	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
 		return stagePhase(), reasonResetEOF
 	}
 
-	// 7. Response-body decode (gzip).
+	// 8. Response-body decode (gzip).
 	if stage == stageDecode {
 		return phaseBody, reasonDecodeError
 	}
@@ -206,7 +223,7 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 	msg := err.Error()
 	lower := strings.ToLower(msg)
 
-	// 8. Route resolution and configuration failures (the router's own
+	// 9. Route resolution and configuration failures (the router's own
 	// errors, wrapped by the transport). The gvisor stack's rejection of a
 	// hostname dial comes first: "resolver not configured" is the stack
 	// declining name resolution, not a bad route reference, and it must
@@ -229,7 +246,7 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		return phaseConnect, reasonRouteUnavail
 	}
 
-	// 9. Proxy-protocol failures: the first hop's TCP was up, but the
+	// 10. Proxy-protocol failures: the first hop's TCP was up, but the
 	// handshake toward the target failed. Minimal substring matches on the
 	// known plugin vocabularies only (plugins/socks5, plugins/http, and the
 	// tunnel providers); anything else must not be guessed at here.
@@ -250,7 +267,7 @@ func classifyProbeFailure(stage string, err error, t phaseTimings) (phase, reaso
 		return phaseProxy, reasonTunnelUnavail
 	}
 
-	// 10. A malformed request spec.
+	// 11. A malformed request spec.
 	if stage == stageRequest {
 		return phaseRequest, reasonBadRequest
 	}

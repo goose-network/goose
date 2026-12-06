@@ -233,6 +233,34 @@ sticky inbound fails closed rather than falling through to the shared
 route. `GET /api/inbounds/{id}/sticky` serves the live view (bindings +
 unassigned users) through the router seam.
 
+**Anti-scraping pacing (`pacing`).** An inbound may declare a `PacingSpec`
+that shapes the traffic it dispatches toward the target: a concurrency cap,
+a rate limit and a Gaussian delay, applied at the LAST hop of the resolved
+route — the exit proxy's dial toward the actual target — so the target site
+sees a slow, jittery, human-like connection pattern instead of a scraper's
+burst. Gates are keyed per (inbound, exit outbound): each exit proxy gets
+its OWN budget, so a pool of exits spreads load while every individual exit
+IP still looks like a low-rate client (with sticky sessions, each account's
+bound exit carries its own budget naturally). The knobs apply in order —
+concurrency slot, rate token (`x/time/rate`, burst defaults to 1 for smooth
+spacing), Gaussian delay (`N(mean, stddev)` milliseconds, clamped to
+`[0, delay_max_ms]`, default max = mean + 4×stddev) — and only the final
+hop's dial is gated; earlier hops toward proxy servers are untouched. Only
+dispatch is paced: the gate is looked up by `meta.InboundID`, which real
+inbound listeners alone set, so probe, full-probe, exit-check and
+proxy-server (upstream) dials ride unpaced and keep measuring the true path.
+A request holds its concurrency slot from admission through the waits, the
+dial and the whole bridged transfer; `dialHops` wraps the final conn in a
+`pacedConn` whose Close releases it (Bridge's teardown, the idle timer and
+dial-error paths all fire it exactly once). Live gates survive rebuilds when
+the normalized spec is unchanged (`router/pacing.go`), so provider churn
+never resets a spent token bucket or in-flight slot counts; gates whose exit
+outbound leaves the fleet are pruned. A wait whose context ends first fails
+the request with the `pacing_canceled` / `pacing_timeout` reason slug. The
+API rejects negative knobs with 400; `Normalize` clamps over-cap values
+(concurrency 16384, rate 10000/s, delay parameters 600000 ms) so a config
+loaded from disk still yields a sane gate.
+
 ## Dynamic providers
 
 A *provider* is a plugin that sources its own proxy servers and feeds them

@@ -394,7 +394,7 @@ func (s *Server) validateEngine(e config.Engine) error {
 // createInbound godoc
 //
 //	@Summary      Create or replace an inbound
-//	@Description  Creates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. Changes apply live: the engine starts/stops listeners on the next config version bump.
+//	@Description  Creates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.
 //	@Tags         inbounds
 //	@Accept       json
 //	@Produce      json
@@ -460,6 +460,10 @@ func (s *Server) inbounds(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, errResponse{err.Error()}, http.StatusBadRequest)
 			return
 		}
+		if err := validateInboundPacing(&in); err != nil {
+			writeJSON(w, errResponse{err.Error()}, http.StatusBadRequest)
+			return
+		}
 		s.cfg.SetInbound(&in)
 		writeJSON(w, in, http.StatusCreated)
 	case r.Method == http.MethodDelete && id != "":
@@ -473,6 +477,29 @@ func (s *Server) inbounds(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, errResponse{"method not allowed"}, http.StatusMethodNotAllowed)
 	}
+}
+
+// validateInboundPacing enforces the pacing spec's shape at write time:
+// negative knobs are typos worth a 400 (the router would normalize them to
+// "off", silently ignoring what the operator asked for). Over-cap values are
+// clamped by config.PacingSpec.Normalize, not rejected — same policy as the
+// engine log budgets.
+func validateInboundPacing(in *config.Inbound) error {
+	p := in.Pacing
+	if p == nil {
+		return nil
+	}
+	switch {
+	case p.Concurrency < 0:
+		return errors.New("pacing.concurrency must not be negative")
+	case p.RatePerSecond < 0:
+		return errors.New("pacing.rate_per_second must not be negative")
+	case p.Burst < 0:
+		return errors.New("pacing.burst must not be negative")
+	case p.DelayMeanMs < 0 || p.DelayStddevMs < 0 || p.DelayMaxMs < 0:
+		return errors.New("pacing delay parameters must not be negative")
+	}
+	return nil
 }
 
 // --- outbounds ---

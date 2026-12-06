@@ -176,6 +176,11 @@ type Inbound struct {
 	// front many accounts (e.g. fingerprint-browser profiles) with distinct,
 	// stable exit proxies. Zero value (nil) keeps plain pool selection.
 	Session *SessionSpec `json:"session,omitempty"`
+	// Pacing shapes the inbound's traffic toward the target for anti-scraping:
+	// a concurrency cap, a rate limit and a Gaussian delay applied at the LAST
+	// hop of the resolved route (the exit proxy's dial toward the actual
+	// target). Zero value (nil) keeps dispatch unpaced.
+	Pacing *PacingSpec `json:"pacing,omitempty"`
 }
 
 // SessionSpec configures sticky-session proxy distribution for an inbound
@@ -205,6 +210,117 @@ type SessionSpec struct {
 // resolves to a pool route is bound to one member, and the binding persists
 // across restarts. Exclusive adds isolation on top of the same binding.
 func (s *SessionSpec) Sticky() bool { return s != nil }
+
+// Pacing caps for an inbound's anti-scraping traffic shaping. They mirror the
+// full-probe ceilings: the concurrency cap bounds the semaphore a gate
+// allocates, the rate cap bounds the token bucket, and the delay cap keeps a
+// Gaussian tail from outliving the listener's dial budget.
+const (
+	// PacingMaxConcurrency caps PacingSpec.Concurrency.
+	PacingMaxConcurrency = 16384
+	// PacingMaxRate caps PacingSpec.RatePerSecond.
+	PacingMaxRate = 10000
+	// PacingMaxDelayMs caps each Gaussian delay parameter (10 minutes).
+	PacingMaxDelayMs = 600000
+)
+
+// PacingSpec is an inbound's anti-scraping traffic shaping: it paces the
+// requests the inbound dispatches so the target site sees a slow, jittery,
+// human-like connection pattern instead of a scraper's burst. The shaping
+// applies to the LAST hop of the resolved route — the exit proxy's connection
+// toward the actual target — and never to the engine's own probe, exit-check
+// or proxy-server (upstream) dials, which must measure the path unpaced.
+//
+// Gates are keyed per (inbound, exit outbound): each exit proxy the inbound
+// rides gets its OWN concurrency/rate/delay budget, so a pool of exits spreads
+// load while every individual exit IP still looks like a low-rate client.
+// With sticky sessions (one user bound to one exit) this gives each account
+// its own budget naturally. Zero value (nil) keeps dispatch unpaced.
+//
+// A request admitted by a gate holds its concurrency slot from admission
+// through the pacing waits, the target dial and the whole bridged transfer,
+// releasing it when the upstream connection closes. The knobs apply in order:
+// concurrency slot, then rate token, then Gaussian delay, then the dial.
+type PacingSpec struct {
+	// Concurrency caps simultaneous in-flight requests of this inbound
+	// through one exit proxy (including their pacing waits). 0 = unlimited.
+	// Negative is rejected at the API; values above PacingMaxConcurrency are
+	// clamped.
+	Concurrency int `json:"concurrency"`
+	// RatePerSecond caps how many requests per second this inbound may admit
+	// through one exit proxy, as a token bucket. Fractions are allowed
+	// (0.5 = one request every two seconds). 0 = unlimited.
+	RatePerSecond float64 `json:"rate_per_second"`
+	// Burst is the token bucket's burst size. 0 defaults to 1 when a rate is
+	// set (smooth spacing — the anti-scraping point); raise it to allow
+	// short bursts up to this many requests at once.
+	Burst int `json:"burst"`
+	// DelayMeanMs is the mean of the Gaussian delay (milliseconds) added
+	// before each last-hop dial. 0 with DelayStddevMs 0 = no delay.
+	DelayMeanMs int `json:"delay_mean_ms"`
+	// DelayStddevMs is the standard deviation of the Gaussian delay
+	// (milliseconds). The sample is clamped to [0, DelayMaxMs]. 0 makes the
+	// delay a constant DelayMeanMs.
+	DelayStddevMs int `json:"delay_stddev_ms"`
+	// DelayMaxMs caps a sampled delay. 0 defaults to mean + 4×stddev (a
+	// Gaussian tail beyond that is vanishingly rare and would only stall a
+	// request). Clamped to PacingMaxDelayMs.
+	DelayMaxMs int `json:"delay_max_ms"`
+}
+
+// Active reports whether the spec sets any shaping knob. A declared-but-empty
+// PacingSpec (all zeros) paces nothing, so dispatch skips it entirely.
+func (p PacingSpec) Active() bool {
+	return p.Concurrency > 0 || p.RatePerSecond > 0 || p.DelayMeanMs > 0 || p.DelayStddevMs > 0
+}
+
+// Normalize applies defaults and clamps to a copy of the spec, so a config
+// loaded from disk (which bypasses API validation) still yields a sane gate:
+// negatives become 0, over-cap values are capped, and the burst/delay-max
+// defaults are filled in. The result is comparable, which is what lets the
+// router keep a live gate across rebuilds when the spec is unchanged.
+func (p PacingSpec) Normalize() PacingSpec {
+	if p.Concurrency < 0 {
+		p.Concurrency = 0
+	}
+	if p.Concurrency > PacingMaxConcurrency {
+		p.Concurrency = PacingMaxConcurrency
+	}
+	if p.RatePerSecond < 0 {
+		p.RatePerSecond = 0
+	}
+	if p.RatePerSecond > PacingMaxRate {
+		p.RatePerSecond = PacingMaxRate
+	}
+	if p.Burst < 0 {
+		p.Burst = 0
+	}
+	if p.RatePerSecond > 0 && p.Burst == 0 {
+		p.Burst = 1
+	}
+	if p.DelayMeanMs < 0 {
+		p.DelayMeanMs = 0
+	}
+	if p.DelayMeanMs > PacingMaxDelayMs {
+		p.DelayMeanMs = PacingMaxDelayMs
+	}
+	if p.DelayStddevMs < 0 {
+		p.DelayStddevMs = 0
+	}
+	if p.DelayStddevMs > PacingMaxDelayMs {
+		p.DelayStddevMs = PacingMaxDelayMs
+	}
+	if p.DelayMaxMs < 0 {
+		p.DelayMaxMs = 0
+	}
+	if p.DelayMaxMs == 0 && (p.DelayMeanMs > 0 || p.DelayStddevMs > 0) {
+		p.DelayMaxMs = p.DelayMeanMs + 4*p.DelayStddevMs
+	}
+	if p.DelayMaxMs > PacingMaxDelayMs {
+		p.DelayMaxMs = PacingMaxDelayMs
+	}
+	return p
+}
 
 // User is one authenticated inbound user. A port with multiple users
 // dispatches each connection to that user's policy.

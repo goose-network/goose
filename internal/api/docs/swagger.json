@@ -493,7 +493,7 @@
         },
         "/api/inbounds": {
             "get": {
-                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
+                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
                 "consumes": [
                     "application/json"
                 ],
@@ -557,7 +557,7 @@
                 }
             },
             "post": {
-                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
+                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
                 "consumes": [
                     "application/json"
                 ],
@@ -623,7 +623,7 @@
         },
         "/api/inbounds/{id}": {
             "get": {
-                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
+                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
                 "consumes": [
                     "application/json"
                 ],
@@ -707,7 +707,7 @@
                 }
             },
             "delete": {
-                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
+                "description": "Returns all configured inbound listeners.\nReturns the inbound listener with the given id.\nCreates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.\nRemoves the inbound listener with the given id and stops it.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2809,6 +2809,14 @@
                     "description": "host:port",
                     "type": "string"
                 },
+                "pacing": {
+                    "description": "Pacing shapes the inbound's traffic toward the target for anti-scraping:\na concurrency cap, a rate limit and a Gaussian delay applied at the LAST\nhop of the resolved route (the exit proxy's dial toward the actual\ntarget). Zero value (nil) keeps dispatch unpaced.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/config.PacingSpec"
+                        }
+                    ]
+                },
                 "policy": {
                     "$ref": "#/definitions/config.InboundPolicy"
                 },
@@ -2890,6 +2898,35 @@
                 "upstream_proxy": {
                     "description": "UpstreamProxy routes this outbound's own connection to its proxy\nserver through an engine-managed route instead of dialing it directly\nfrom the engine host. Empty (the default) keeps the pre-existing\nbehavior: the server connection rides the engine stack alone. The\nreference forms are the same ones ProviderSpec.UpstreamProxy accepts\n(outbound:\u003cid\u003e, pool:\u003cid\u003e, chain:\u003cid\u003e, a bare id, or \"direct\"). The\nengine resolves the reference at dial time against live config and\ninjects the dialer into the plugin's config map under\npkg/plugin.UpstreamDialerKey; outbound plugins that support an\nupstream (http, socks5, mihomo-*, singbox-*) reach their server\nthrough it, composing with the engine stack: the route's own first\nhop dials through the engine's system/gvisor stack.",
                     "type": "string"
+                }
+            }
+        },
+        "config.PacingSpec": {
+            "type": "object",
+            "properties": {
+                "burst": {
+                    "description": "Burst is the token bucket's burst size. 0 defaults to 1 when a rate is\nset (smooth spacing — the anti-scraping point); raise it to allow\nshort bursts up to this many requests at once.",
+                    "type": "integer"
+                },
+                "concurrency": {
+                    "description": "Concurrency caps simultaneous in-flight requests of this inbound\nthrough one exit proxy (including their pacing waits). 0 = unlimited.\nNegative is rejected at the API; values above PacingMaxConcurrency are\nclamped.",
+                    "type": "integer"
+                },
+                "delay_max_ms": {
+                    "description": "DelayMaxMs caps a sampled delay. 0 defaults to mean + 4×stddev (a\nGaussian tail beyond that is vanishingly rare and would only stall a\nrequest). Clamped to PacingMaxDelayMs.",
+                    "type": "integer"
+                },
+                "delay_mean_ms": {
+                    "description": "DelayMeanMs is the mean of the Gaussian delay (milliseconds) added\nbefore each last-hop dial. 0 with DelayStddevMs 0 = no delay.",
+                    "type": "integer"
+                },
+                "delay_stddev_ms": {
+                    "description": "DelayStddevMs is the standard deviation of the Gaussian delay\n(milliseconds). The sample is clamped to [0, DelayMaxMs]. 0 makes the\ndelay a constant DelayMeanMs.",
+                    "type": "integer"
+                },
+                "rate_per_second": {
+                    "description": "RatePerSecond caps how many requests per second this inbound may admit\nthrough one exit proxy, as a token bucket. Fractions are allowed\n(0.5 = one request every two seconds). 0 = unlimited.",
+                    "type": "number"
                 }
             }
         },

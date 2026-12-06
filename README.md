@@ -233,6 +233,53 @@ Admin surface:
   distributor immediately re-places the user on a different free member
   when one exists (omit `user` for a no-auth inbound's shared scope).
 
+### Anti-scraping pacing: concurrency, rate limit, Gaussian delay
+
+Declare a `pacing` spec on an inbound to shape the traffic it sends toward
+the target site — a slow, jittery, human-like connection pattern instead of
+a scraper's burst. The shaping applies to the **last hop** of the resolved
+route (the exit proxy's connection toward the actual target), never to the
+engine's own probes or proxy-server fetches:
+
+```json
+"inbounds": [
+  {
+    "id": "scraper",
+    "protocol": "socks5",
+    "listen": "127.0.0.1:3568",
+    "policy": { "pool_id": "fleet" },
+    "pacing": {
+      "concurrency": 2,
+      "rate_per_second": 0.5,
+      "burst": 1,
+      "delay_mean_ms": 1200,
+      "delay_stddev_ms": 400
+    }
+  }
+]
+```
+
+Semantics:
+
+- **Per exit proxy.** Each outbound the inbound rides gets its own budget:
+  with the spec above, every exit IP in `fleet` sees at most 2 simultaneous
+  connections and one new request every ~2 seconds. Combined with
+  `session` (sticky per-user exits), each account paces its own exit.
+- **Knob order.** A request takes a concurrency slot, waits for a rate
+  token, sleeps a Gaussian delay `N(delay_mean_ms, delay_stddev_ms)`
+  (clamped to `[0, delay_max_ms]`; default max = mean + 4×stddev), then the
+  exit dials the target. `delay_stddev_ms: 0` makes the delay constant;
+  `burst` defaults to 1 (smooth spacing) when a rate is set.
+- **Slot lifetime.** The concurrency slot is held for the whole request —
+  pacing waits, dial and bridged transfer — and released when the upstream
+  connection closes. Requests that wait past their deadline fail with a
+  `pacing_timeout` / `pacing_canceled` metric reason.
+- **Zero = off.** Every knob defaults to unlimited/no delay; omit `pacing`
+  entirely for unpaced dispatch. Negative values are rejected (400);
+  over-cap values are clamped (concurrency 16384, rate 10000/s, delay
+  parameters 600000 ms). Live budgets survive provider churn and config
+  rebuilds; a spec edit resets them.
+
 ### Routed provider fetches (`upstream_proxy`)
 
 A provider's own URL fetches — the subscription download, the Psiphon
