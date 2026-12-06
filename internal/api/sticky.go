@@ -13,24 +13,27 @@ import (
 
 // validateInboundSession enforces the session spec's shape at write time:
 // sticky distribution needs a pool to distribute — the inbound's own
-// pool_id, or at least one per-user pool_id override. A session on an
-// inbound whose routes are all chains/outbound pins/nothing would bind no
-// scope at all, which is a config mistake, not a feature. (Reference
-// existence is deliberately not checked here — same as the rest of the
-// inbound policy: the router fails closed per scope on a missing pool.)
+// pool_id, or a chain_id whose last layer distributes when it is a pool, or
+// at least one per-user pool_id/chain_id override. A session on an inbound
+// whose routes are all outbound pins/nothing would bind no scope at all,
+// which is a config mistake, not a feature. (Reference existence and the
+// chain's last-layer shape are deliberately not checked here — same as the
+// rest of the inbound policy: the router fails closed per scope on a
+// missing pool, and leaves a fixed-exit chain static by the operator's
+// choice.)
 func validateInboundSession(in *config.Inbound) error {
 	if in.Session == nil {
 		return nil
 	}
-	if in.Policy.PoolID != "" {
+	if in.Policy.PoolID != "" || in.Policy.ChainID != "" {
 		return nil
 	}
 	for _, u := range in.Users {
-		if u.Policy != nil && u.Policy.PoolID != "" {
+		if u.Policy != nil && (u.Policy.PoolID != "" || u.Policy.ChainID != "") {
 			return nil
 		}
 	}
-	return errors.New("session requires a pool route: set policy.pool_id or a per-user policy.pool_id override")
+	return errors.New("session requires a pool or chain route: set policy.pool_id or policy.chain_id, or a per-user policy override")
 }
 
 // inboundSticky dispatches /api/inbounds/{id}/sticky: GET views the bindings,
@@ -58,7 +61,7 @@ func (s *Server) inboundSticky(w http.ResponseWriter, r *http.Request, id string
 // viewSticky godoc
 //
 //	@Summary      View sticky-session bindings
-//	@Description  Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.
+//	@Description  Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or the scope's pool / chain-exit pool unresolved). 404 when the inbound is unknown or carries no session spec.
 //	@Tags         inbounds
 //	@Produce      json
 //	@Param        id path string true "Inbound id"
@@ -79,7 +82,7 @@ func (s *Server) inboundStickyView(w http.ResponseWriter, r *http.Request, id st
 // releaseSticky godoc
 //
 //	@Summary      Release a sticky-session binding
-//	@Description  Drops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.
+//	@Description  Drops one scope's binding and immediately re-runs the distribution: the scope lands on a different free member of its exit pool when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.
 //	@Tags         inbounds
 //	@Produce      json
 //	@Param        id path string true "Inbound id"

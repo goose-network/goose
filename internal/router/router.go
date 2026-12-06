@@ -49,9 +49,10 @@ type Router struct {
 	// sessions is the live sticky-session assignment view (scope → binding),
 	// seeded from the metrics store at New and kept in sync with it by the
 	// rebuild allocator (sticky.go). Guarded by mu. The allocator turns each
-	// binding into a single-member pinned route at rebuild; exclusive
-	// distribution makes the pinning one-to-one, so no two users of an
-	// inbound ever share a proxy.
+	// binding into a pinned-exit route at rebuild — a single-member layer for
+	// pool routes, the chain's cloned prefix ahead of that layer for chain
+	// routes (only the LAST hop is pinned); exclusive distribution makes the
+	// pinning one-to-one, so no two users of an inbound ever share a proxy.
 	sessions map[string]core.SessionAssignment
 	// releaseAvoid remembers, per scope, the member a ReleaseSticky just
 	// dropped, so the immediate re-allocation prefers a different free
@@ -366,11 +367,12 @@ func (r *Router) rebuild() {
 		}
 		r.policy.inbounds[in.ID] = ip
 	}
-	// Sticky-session distribution: pins each pool-routed user of a
-	// session inbound to one pool member (sticky.go). Runs after the policy
-	// pass so it can replace participating routes with pins/deny chains,
-	// and before the prober reconcile so a rebuild is one coherent epoch.
-	r.reconcileSessionsLocked(inbounds)
+	// Sticky-session distribution: pins each pool-routed scope of a session
+	// inbound — including the last layer of a chain route whose exit is a
+	// pool — to one member (sticky.go). Runs after the policy pass so it can
+	// replace participating routes with pins/deny chains, and before the
+	// prober reconcile so a rebuild is one coherent epoch.
+	r.reconcileSessionsLocked(inbounds, chainSpecs)
 	// Anti-scraping pacing: reconcile each inbound's traffic-shaping gates
 	// (pacing.go) from the same epoch snapshot, keeping live gate state when
 	// the spec is unchanged. After the outbounds pass so gate pruning sees

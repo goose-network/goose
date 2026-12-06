@@ -43,9 +43,12 @@ func newStickyServer(t *testing.T, fs *fakeSticky) (*httptest.Server, *config.St
 	return hs, cfg
 }
 
-// TestInboundSessionValidation: a session spec requires a pool route — the
-// inbound's own pool_id or a per-user override. Anything else is a 400 at
-// write time (the router would bind no scope at all).
+// TestInboundSessionValidation: a session spec requires a pool or chain
+// route — the inbound's own pool_id/chain_id or a per-user override.
+// Anything else is a 400 at write time (the router would bind no scope at
+// all). Validation is shape-only: a chain's last layer distributes when it
+// is a pool; a fixed-exit chain simply binds no scope (router leaves it
+// static), so chain_id is accepted without resolving the reference.
 func TestInboundSessionValidation(t *testing.T) {
 	hs, _ := newStickyServer(t, nil)
 
@@ -57,13 +60,14 @@ func TestInboundSessionValidation(t *testing.T) {
 	// No route at all → 400.
 	code, body := do(t, hs, http.MethodPost, "/api/inbounds", "", base)
 	assert.Equal(t, http.StatusBadRequest, code)
-	assert.Contains(t, string(body), "pool route")
+	assert.Contains(t, string(body), "pool or chain route")
 
-	// Chain-only route → 400 (chains are static, nothing to distribute).
+	// Chain-only route → 201 (its last layer distributes when it is a pool;
+	// shape-only validation, same write-order independence as pool_id).
 	chainOnly := base
 	chainOnly.Policy = config.InboundPolicy{ChainID: "c1"}
 	code, _ = do(t, hs, http.MethodPost, "/api/inbounds", "", chainOnly)
-	assert.Equal(t, http.StatusBadRequest, code)
+	assert.Equal(t, http.StatusCreated, code)
 
 	// Outbound-pin-only route → 400.
 	pinOnly := base
@@ -82,6 +86,18 @@ func TestInboundSessionValidation(t *testing.T) {
 	userPool.Users = []config.User{{Username: "u", Password: "p", Policy: &config.InboundPolicy{PoolID: "p2"}}}
 	code, _ = do(t, hs, http.MethodPost, "/api/inbounds", "", userPool)
 	assert.Equal(t, http.StatusCreated, code)
+
+	// Per-user chain override on an otherwise routeless inbound → 201.
+	userChain := base
+	userChain.Users = []config.User{{Username: "u", Password: "p", Policy: &config.InboundPolicy{ChainID: "c2"}}}
+	code, _ = do(t, hs, http.MethodPost, "/api/inbounds", "", userChain)
+	assert.Equal(t, http.StatusCreated, code)
+
+	// Per-user outbound pin only (no pool/chain anywhere) → 400.
+	userPin := base
+	userPin.Users = []config.User{{Username: "u", Password: "p", Policy: &config.InboundPolicy{OutboundID: "ob2"}}}
+	code, _ = do(t, hs, http.MethodPost, "/api/inbounds", "", userPin)
+	assert.Equal(t, http.StatusBadRequest, code)
 
 	// No session spec → unchanged acceptance (no pool needed).
 	plain := config.Inbound{ID: "plain", Protocol: "http", Listen: "127.0.0.1:0"}

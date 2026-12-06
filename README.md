@@ -180,11 +180,14 @@ as an outbound of its own.
 
 ### Sticky sessions: one port, many accounts, isolated exits
 
-An inbound carrying several user/pass pairs can distribute its pool across
-the users **one proxy per user**, with each user's traffic pinned to its own
-exit — the fingerprint-browser multi-account shape, where user2 must never
-appear to come from user1's IP. Declare a `session` on the inbound (its
-policy must route through a pool):
+An inbound carrying several user/pass pairs can distribute its exit pool
+across the users **one proxy per user**, with each user's traffic pinned to
+its own exit — the fingerprint-browser multi-account shape, where user2 must
+never appear to come from user1's IP. Declare a `session` on the inbound (its
+policy must route through a pool, or through a named chain whose LAST layer
+is a pool — then only that exit hop is pinned and the chain's earlier hops
+keep their normal per-request selection, so one account keeps a stable exit
+IP behind rotating relays):
 
 ```json
 "inbounds": [
@@ -204,11 +207,11 @@ policy must route through a pool):
 
 Semantics:
 
-- **Sticky.** Each user is bound to one pool member and every request rides
-  it. Bindings are durable (metrics DB): they survive config rebuilds —
-  provider polls included — and engine restarts, so an account keeps its
-  exit IP for its lifetime. Placement is deterministic (jump consistent
-  hash over the free members).
+- **Sticky.** Each user is bound to one member of its exit pool and every
+  request rides it as the final hop. Bindings are durable (metrics DB): they
+  survive config rebuilds — provider polls included — and engine restarts,
+  so an account keeps its exit IP for its lifetime. Placement is
+  deterministic (jump consistent hash over the free members).
 - **Exclusive.** With `"exclusive": true` the binding is one-to-one: a
   member assigned to one user is removed from every other user's candidate
   set. When users outnumber pool members, the extra users get **no route**
@@ -216,14 +219,17 @@ Semantics:
   share a proxy. A user whose assigned proxy is measured unreachable also
   fails closed — the engine never silently switches an account's exit IP.
   Without `exclusive`, users still stick but may share members.
-- **Reassignment** happens only when the assigned member leaves the pool
-  (or the operator releases the binding). A member that turns
+- **Reassignment** happens when the assigned member leaves the exit pool,
+  the operator releases the binding, or — under `exclusive` — an operator's
+  static pin takes an already-bound member (that binding is re-placed,
+  exactly like a pool departure). A member that turns
   filter-excluded or measured unreachable keeps its pin and fails closed —
   the exit IP never silently changes. New placements draw only from
   members the pool's and the user's filters admit. Users with an explicit
-  `outbound_id` / `chain_id` policy are static by choice and keep their
-  route; under exclusive distribution an explicit `outbound_id` pin also
-  reserves that member from the distributed free set.
+  `outbound_id` policy, or a chain whose last built layer is a fixed
+  outbound, are static by choice and keep their route; under exclusive
+  distribution those pinned exits are also reserved from the distributed
+  free set.
 
 Admin surface:
 

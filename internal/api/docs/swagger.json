@@ -793,7 +793,7 @@
         },
         "/api/inbounds/{id}/sticky": {
             "get": {
-                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or pool route unresolved). 404 when the inbound is unknown or carries no session spec.",
+                "description": "Returns the inbound's sticky-session state: the durable per-user proxy bindings (scope, outbound, assigned-at) and the users whose requests fail closed because no outbound is assigned (exclusive pool exhausted or the scope's pool / chain-exit pool unresolved). 404 when the inbound is unknown or carries no session spec.",
                 "produces": [
                     "application/json"
                 ],
@@ -844,7 +844,7 @@
                 }
             },
             "delete": {
-                "description": "Drops one scope's binding and immediately re-runs the distribution: the scope lands on a different free pool member when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
+                "description": "Drops one scope's binding and immediately re-runs the distribution: the scope lands on a different free member of its exit pool when one exists (best effort — with no alternative it keeps its old proxy; under exclusive distribution it never steals another user's member). The user query parameter names the username; omit it (or pass empty) for the no-auth scope of a userless inbound. 404 when the inbound is unknown, carries no session spec, or the scope holds no binding.",
                 "produces": [
                     "application/json"
                 ],
@@ -2825,7 +2825,7 @@
                     "type": "string"
                 },
                 "session": {
-                    "description": "Session turns the inbound's pool route into a per-user sticky-session\ndistributor: each authenticated user is assigned one outbound of the\npool and every request of that user rides it, so one listener port can\nfront many accounts (e.g. fingerprint-browser profiles) with distinct,\nstable exit proxies. Zero value (nil) keeps plain pool selection.",
+                    "description": "Session turns the inbound's pool route — or the last layer of its\nchain route, when that layer is a pool — into a per-user sticky-session\ndistributor: each authenticated user is assigned one outbound of that\nexit pool and every request of that user rides it as the final hop, so\none listener port can front many accounts (e.g. fingerprint-browser\nprofiles) with distinct, stable exit proxies. A chain's earlier hops\nkeep their normal per-request selection. Zero value (nil) keeps plain\npool/chain selection.",
                     "allOf": [
                         {
                             "$ref": "#/definitions/config.SessionSpec"
@@ -3031,7 +3031,7 @@
             "type": "object",
             "properties": {
                 "exclusive": {
-                    "description": "Exclusive isolates the users from each other: an outbound assigned to\none user of this inbound is removed from every other user's candidate\nset, so user2 can never ride user1's proxy — not even when user1's\nproxy is down (user2's requests fail instead of leaking onto it).\nAssignments are one-to-one: when users outnumber pool members, the\nextra users get no route and their requests fail closed rather than\nshare. Default false.",
+                    "description": "Exclusive isolates the users from each other: an outbound assigned to\none user of this inbound is removed from every other user's candidate\nset, so user2 can never ride user1's proxy — not even when user1's\nproxy is down (user2's requests fail instead of leaking onto it).\nAssignments are one-to-one: when users outnumber exit-pool members,\nthe extra users get no route and their requests fail closed rather than\nshare. Default false.",
                     "type": "boolean"
                 }
             }
@@ -3707,7 +3707,7 @@
                     "type": "string"
                 },
                 "outboundID": {
-                    "description": "OutboundID is the pool member this scope sticks to.",
+                    "description": "OutboundID is the exit-pool member this scope sticks to: the pool\nroute's member, or the pinned last layer of its chain route.",
                     "type": "string"
                 },
                 "scope": {
@@ -3736,7 +3736,7 @@
                     "type": "string"
                 },
                 "unassigned": {
-                    "description": "Unassigned lists the usernames whose requests fail closed (exclusive\npool exhausted, or the pool route unresolved). The empty string names\nthe no-auth scope of a userless inbound.",
+                    "description": "Unassigned lists the usernames whose requests fail closed (exclusive\npool exhausted, or the scope's pool / chain-exit pool unresolved). The\nempty string names the no-auth scope of a userless inbound.",
                     "type": "array",
                     "items": {
                         "type": "string"

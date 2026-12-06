@@ -170,11 +170,14 @@ type Inbound struct {
 	Listen   string        `json:"listen"`   // host:port
 	Users    []User        `json:"users"`    // empty => no auth
 	Policy   InboundPolicy `json:"policy"`
-	// Session turns the inbound's pool route into a per-user sticky-session
-	// distributor: each authenticated user is assigned one outbound of the
-	// pool and every request of that user rides it, so one listener port can
-	// front many accounts (e.g. fingerprint-browser profiles) with distinct,
-	// stable exit proxies. Zero value (nil) keeps plain pool selection.
+	// Session turns the inbound's pool route — or the last layer of its
+	// chain route, when that layer is a pool — into a per-user sticky-session
+	// distributor: each authenticated user is assigned one outbound of that
+	// exit pool and every request of that user rides it as the final hop, so
+	// one listener port can front many accounts (e.g. fingerprint-browser
+	// profiles) with distinct, stable exit proxies. A chain's earlier hops
+	// keep their normal per-request selection. Zero value (nil) keeps plain
+	// pool/chain selection.
 	Session *SessionSpec `json:"session,omitempty"`
 	// Pacing shapes the inbound's traffic toward the target for anti-scraping:
 	// a concurrency cap, a rate limit and a Gaussian delay applied at the LAST
@@ -185,29 +188,33 @@ type Inbound struct {
 
 // SessionSpec configures sticky-session proxy distribution for an inbound
 // whose policy routes through a pool (pool_id, optionally narrowed by
-// filters). It applies to every user of the inbound whose effective route
-// is that pool — including users with no policy of their own and users
-// whose per-user policy overrides the pool — and to the no-auth scope when
-// the listener has no users. Each participating scope is bound to ONE pool
-// member and every request of the scope rides it; bindings persist across
-// config rebuilds and engine restarts. A user pinned to one outbound
-// (outbound_id) or routed through a named chain (chain_id) is static by the
-// operator's own choice and is left alone — under Exclusive, an explicit
-// outbound pin also reserves that member from the distributed free set.
+// filters) or through a named chain (chain_id) whose LAST layer is a pool.
+// It applies to every user of the inbound whose effective route is such a
+// pool — including users with no policy of their own and users whose
+// per-user policy overrides the route — and to the no-auth scope when the
+// listener has no users. Each participating scope is bound to ONE member
+// of that exit pool and every request of the scope rides it as the final
+// hop; a chain route's prefix layers keep their normal per-request
+// selection. Bindings persist across config rebuilds and engine restarts.
+// A user pinned to one outbound (outbound_id) or routed through a chain
+// whose last layer is a fixed outbound is static by the operator's own
+// choice and is left alone — under Exclusive, those pinned exits also
+// reserve the member from the distributed free set.
 type SessionSpec struct {
 	// Exclusive isolates the users from each other: an outbound assigned to
 	// one user of this inbound is removed from every other user's candidate
 	// set, so user2 can never ride user1's proxy — not even when user1's
 	// proxy is down (user2's requests fail instead of leaking onto it).
-	// Assignments are one-to-one: when users outnumber pool members, the
-	// extra users get no route and their requests fail closed rather than
+	// Assignments are one-to-one: when users outnumber exit-pool members,
+	// the extra users get no route and their requests fail closed rather than
 	// share. Default false.
 	Exclusive bool `json:"exclusive"`
 }
 
 // Sticky reports whether the inbound distributes sticky per-user sessions.
 // Declaring a SessionSpec at all opts in: every user of the inbound that
-// resolves to a pool route is bound to one member, and the binding persists
+// resolves to a pool route — or a chain route whose last layer is a pool —
+// is bound to one member of that exit pool, and the binding persists
 // across restarts. Exclusive adds isolation on top of the same binding.
 func (s *SessionSpec) Sticky() bool { return s != nil }
 

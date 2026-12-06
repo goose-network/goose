@@ -14,30 +14,40 @@ import (
 )
 
 // Sticky-session distribution (config.SessionSpec on an inbound). One
-// listener port carries many user/pass pairs; each authenticated user is
-// bound to ONE member of the inbound's pool, and every request of that user
-// rides that member. Bindings are durable (metrics bucketSessions) so a
-// fingerprint-browser profile keeps its exit IP across config rebuilds and
-// engine restarts. With Exclusive, the binding is one-to-one: a member
+// listener port carries many user/pass pairs; each authenticated scope is
+// bound to ONE member of its exit pool — the inbound's pool route, or the
+// LAST layer of its named chain when that layer is a pool — and every
+// request of the scope rides that member as its exit. A chain's prefix
+// layers keep their normal per-request selection: only the hop that dials
+// the actual target is pinned. Bindings are durable (metrics bucketSessions)
+// so a fingerprint-browser profile keeps its exit IP across config rebuilds
+// and engine restarts. With Exclusive, the binding is one-to-one: a member
 // assigned to one user is removed from every other user's candidate set, so
 // user2 can never ride user1's proxy — even when user1's proxy is down
 // (user2 fails closed instead of leaking onto it).
 //
 // The mechanism is rebuild-time pinning, not a runtime selector: the
 // allocator (reconcileSessionsLocked) runs inside rebuild and replaces each
-// participating user's pool route with a single-member pinned route (the
-// same shape an explicit outbound_id policy resolves to). Dispatch is
-// unchanged — fixedSelector picks the one member — and isolation is
-// structural: the route literally contains only the user's proxy. Users
-// with an explicit outbound_id or chain_id policy are static by the
-// operator's own choice: they keep their route, and their pinned outbound
-// (when it is a pool member) is reserved from the free set so the allocator
-// never hands it to another user.
+// participating scope's route with a single-member pinned exit (the same
+// shape an explicit outbound_id policy resolves to; for chain routes the
+// prefix layers ride ahead of the pin unchanged). Dispatch is unchanged —
+// fixedSelector picks the one member — and isolation is structural: the
+// exit layer literally contains only the user's proxy. Scopes with an
+// explicit outbound_id policy, or a chain whose last layer is a fixed
+// outbound pin, are static by the operator's own choice: they keep their
+// route, and their pinned outbound (the chain's exit) is reserved from the
+// free set under Exclusive so the allocator never hands it to another user.
 //
-// Reassignment happens ONLY when a binding's member leaves the pool (or the
-// operator releases the binding). A member measured unreachable does NOT
-// trigger reassignment: the pinned route fails closed at the layer-0
-// reachability gate rather than silently switching the user's exit IP.
+// Reassignment happens ONLY when a binding's member leaves the exit pool
+// (or the operator releases the binding). A member measured unreachable
+// does NOT trigger reassignment. For pool routes and single-layer chains
+// the pinned exit is layer 0, so it fails closed at the layer-0 reachability
+// gate; for a multi-layer chain the exit rides behind the prefix, where
+// local reachability says nothing — an unreachable pinned exit fails at the
+// final-hop dial instead. Either way the user's exit IP never silently
+// switches. (Request metric rows project onto Chain[0] — the first hop —
+// so chain-scope traffic feeds the prefix hop's stats; the pinned exit's
+// health comes from probes/full-probes, not from request rows.)
 
 // errSessionUnassigned is the fail-closed error for a sticky scope that holds
 // no assignment this rebuild: exclusive distribution exhausted the pool's
@@ -79,20 +89,27 @@ func sessionDenyChain(scope string) core.Chain {
 }
 
 // sessionScopeInfo is one participating scope of a sticky inbound: a user
-// (or the whole no-auth inbound) whose effective policy resolves to a pool.
+// (or the whole no-auth inbound) whose effective policy resolves to a pool,
+// or to a named chain whose last built layer is a pool.
 type sessionScopeInfo struct {
 	scope  string // core.SessionScope(inboundID, user)
 	user   string // "" for the no-auth scope
-	poolID string
-	// members is the pool's RAW built membership (rebuild epoch). Persisted
-	// bindings are validated against it: a member that merely turns
-	// filter-excluded (e.g. a latency spike past the operator's max) keeps
-	// its pin and fails closed at dispatch — reassignment stays reserved
-	// for pool departure / operator release, so a transient measurement
-	// never moves a user's exit IP.
+	poolID string // the EXIT pool: the policy's pool, or the chain's last layer
+	// prefix holds the chain layers BEFORE the pinned exit (nil for pool
+	// routes): a fresh slice cloned from the built chain at classification,
+	// policy filters appended per layer exactly as chainWithFilters would.
+	// pinRoute copies it into a fresh chain — never appends into its backing
+	// (the built chain's backing is shared with every other route).
+	prefix core.Chain
+	// members is the exit pool's RAW built membership (rebuild epoch).
+	// Persisted bindings are validated against it: a member that merely
+	// turns filter-excluded (e.g. a latency spike past the operator's max)
+	// keeps its pin and fails closed at dispatch — reassignment stays
+	// reserved for pool departure / operator release, so a transient
+	// measurement never moves a user's exit IP.
 	members []core.Outbound
-	// candidates is members narrowed by the pool's + the effective policy's
-	// filters — the set NEW placements draw from. Assigning a
+	// candidates is members narrowed by the exit pool's + the effective
+	// policy's filters — the set NEW placements draw from. Assigning a
 	// filter-excluded member would deny the scope forever (pinRoute keeps
 	// the filters on the pinned layer) even while admissible members sit
 	// free. All filters are request-independent today, so the
@@ -103,13 +120,53 @@ type sessionScopeInfo struct {
 
 // stickyScope classifies one effective policy for session distribution. It
 // mirrors resolveRoute's precedence (chain > outbound > pool, each falling
-// through when the reference does not resolve): only a POOL route
-// participates — a resolved chain or outbound pin is static by the
-// operator's choice. Returns ok=false for static or unresolved routes.
-func (r *Router) stickyScope(in *config.Inbound, user string, p config.InboundPolicy) (sessionScopeInfo, bool) {
+// through when the reference does not resolve): a POOL route participates,
+// and so does a resolved chain whose last built layer is a pool — the scope
+// binds that exit pool and keeps the chain's prefix. A chain with a fixed
+// outbound exit and an outbound pin are static by the operator's choice.
+// Returns ok=false for static or unresolved routes. chainSpecs is the
+// rebuild epoch's chain-spec snapshot (never re-read config here — see
+// rebuild's snapshot-epoch comment).
+func (r *Router) stickyScope(in *config.Inbound, user string, p config.InboundPolicy, chainSpecs map[string]*config.ChainSpec) (sessionScopeInfo, bool) {
 	if p.ChainID != "" {
 		if ch, ok := r.chains[p.ChainID]; ok && len(ch) > 0 {
-			return sessionScopeInfo{}, false
+			poolID, _, refOK := r.chainExitRef(chainSpecs, p.ChainID)
+			if !refOK || poolID == "" {
+				// Fixed-exit chain (or a missing spec, defensively): the
+				// operator pinned the exit by hand — static, nothing to bind.
+				return sessionScopeInfo{}, false
+			}
+			var filters []core.Filter
+			for _, fs := range p.Filters {
+				if f, err := filter.New(fs.Type, fs.Params); err == nil {
+					filters = append(filters, f)
+				}
+			}
+			bp := r.pools[poolID] // non-nil: chainExitRef resolved pool-first this epoch
+			// Clone the prefix: chainWithFilters returns the built chain
+			// ITSELF when the policy has no filters, so its backing is shared
+			// with every other route on this chain — never write into it.
+			prefix := slices.Clone(ch[:len(ch)-1])
+			if len(filters) > 0 {
+				for i, layer := range prefix {
+					fs := make([]core.Filter, 0, len(layer.Filters)+len(filters))
+					fs = append(fs, layer.Filters...)
+					fs = append(fs, filters...)
+					prefix[i] = core.ChainLayer{Filters: fs, Selector: layer.Selector}
+				}
+			}
+			combined := make([]core.Filter, 0, len(bp.filters)+len(filters))
+			combined = append(combined, bp.filters...)
+			combined = append(combined, filters...)
+			return sessionScopeInfo{
+				scope:      core.SessionScope(in.ID, user),
+				user:       user,
+				poolID:     poolID,
+				prefix:     prefix,
+				members:    bp.outbounds,
+				candidates: applyFilters(combined, bp.outbounds, core.Metadata{}),
+				filters:    filters,
+			}, true
 		}
 	}
 	if p.OutboundID != "" {
@@ -147,13 +204,39 @@ func (r *Router) stickyScope(in *config.Inbound, user string, p config.InboundPo
 	}, true
 }
 
+// chainExitRef recovers the LAST BUILT layer's spec reference by replaying
+// the chain spec BACKWARDS against the same-epoch built pools/outbounds
+// (pool-first, mirroring the chain build): unknown refs were skipped keeping
+// order, so the last resolving ref IS the last built layer — never index
+// spec.Layers[len-1] directly. Callers must already hold r.chains[chainID]
+// ok && len>0 (which rules out path-pool-skipped and all-unknown chains).
+// Returns poolID for a pool exit, outboundID for a fixed exit, ok=false
+// when the spec is missing (defensive: degrade to static, never panic).
+func (r *Router) chainExitRef(chainSpecs map[string]*config.ChainSpec, chainID string) (poolID, outboundID string, ok bool) {
+	spec, sok := chainSpecs[chainID]
+	if !sok || spec == nil {
+		return "", "", false
+	}
+	for i := len(spec.Layers) - 1; i >= 0; i-- {
+		ref := spec.Layers[i]
+		if _, pok := r.pools[ref]; pok {
+			return ref, "", true
+		}
+		if _, ook := r.outbounds[ref]; ook {
+			return "", ref, true
+		}
+	}
+	return "", "", false
+}
+
 // reconcileSessionsLocked is rebuild's sticky-session pass: it sweeps
 // bindings whose scope no longer participates, keeps every still-valid
 // binding, assigns free members to the remaining scopes deterministically,
 // persists the deltas, and installs each scope's pinned (or deny) route on
 // the inbound's policy. Caller holds r.mu (or is the pre-publication New
-// constructor). inbounds is the epoch snapshot the policy pass consumed.
-func (r *Router) reconcileSessionsLocked(inbounds []*config.Inbound) {
+// constructor). inbounds and chainSpecs are the epoch snapshots the policy
+// pass consumed.
+func (r *Router) reconcileSessionsLocked(inbounds []*config.Inbound, chainSpecs map[string]*config.ChainSpec) {
 	if r.sessions == nil {
 		r.sessions = map[string]core.SessionAssignment{}
 	}
@@ -178,25 +261,26 @@ func (r *Router) reconcileSessionsLocked(inbounds []*config.Inbound) {
 		g := inboundSessions{in: in, ip: ip}
 		if len(in.Users) == 0 {
 			// No-auth listener: the whole inbound is one shared scope.
-			if sc, ok := r.stickyScope(in, "", in.Policy); ok {
+			if sc, ok := r.stickyScope(in, "", in.Policy, chainSpecs); ok {
 				g.scopes = append(g.scopes, sc)
 				live[sc.scope] = true
 			} else if r.resolveRoute(in.Policy) == nil {
 				// The shared scope's route resolves to nothing (missing
 				// pool, no route): fail closed rather than fall through to
 				// the all-outbounds fallback selector. A resolved static
-				// pin/chain is the operator's choice and is left alone.
+				// pin or fixed-exit chain is the operator's choice and is
+				// left alone.
 				ip.route = sessionDenyChain(in.ID)
 				ip.stickyDenied = append(ip.stickyDenied, "")
 			}
 		}
 		for _, u := range in.Users {
 			// Every configured user participates when their merged route is
-			// a pool — including users with no policy of their own (they
-			// inherit the inbound's). Static users keep the route the policy
-			// pass already resolved.
+			// a pool or a chain with a pool exit — including users with no
+			// policy of their own (they inherit the inbound's). Static users
+			// keep the route the policy pass already resolved.
 			merged := effectivePolicy(in.Policy, u.Policy)
-			if sc, ok := r.stickyScope(in, u.Username, merged); ok {
+			if sc, ok := r.stickyScope(in, u.Username, merged, chainSpecs); ok {
 				g.scopes = append(g.scopes, sc)
 				live[sc.scope] = true
 				continue
@@ -204,8 +288,8 @@ func (r *Router) reconcileSessionsLocked(inbounds []*config.Inbound) {
 			// A user whose merged route resolves to NOTHING must fail
 			// closed on a sticky inbound: dispatch would otherwise fall
 			// through to the inbound's shared route and leak the user onto
-			// another user's proxy. (A resolved chain/outbound pin is the
-			// operator's own static choice and is left alone.)
+			// another user's proxy. (A resolved outbound pin or fixed-exit
+			// chain is the operator's own static choice and is left alone.)
 			if r.resolveRoute(merged) == nil {
 				scope := core.SessionScope(in.ID, u.Username)
 				ip.userRoutes[u.Username] = sessionDenyChain(scope)
@@ -234,29 +318,34 @@ func (r *Router) reconcileSessionsLocked(inbounds []*config.Inbound) {
 		r.deleteSession(scope)
 	}
 	for _, g := range groups {
-		r.allocateInboundSessionsLocked(g.in, g.ip, g.scopes)
+		r.allocateInboundSessionsLocked(g.in, g.ip, g.scopes, chainSpecs)
 	}
 }
 
-// allocateInboundSessionsLocked distributes one sticky inbound's pool
+// allocateInboundSessionsLocked distributes one sticky inbound's exit-pool
 // members across its participating scopes: keep valid persisted bindings
 // first (stickiness), then place unassigned scopes on the free members with
 // jump hash (deterministic, minimal-reshuffle). Under Exclusive the used set
 // makes the distribution one-to-one and scopes that find no free member
-// fail closed. Routes are installed as single-member pins carrying the
-// pool's + policy's filters, so dispatch is the ordinary fixed-pin path.
-func (r *Router) allocateInboundSessionsLocked(in *config.Inbound, ip *inboundPolicy, scopes []sessionScopeInfo) {
+// fail closed. Routes are installed as single-member exit pins carrying the
+// exit pool's + policy's filters (chain scopes keep their prefix layers),
+// so dispatch is the ordinary fixed-pin path.
+func (r *Router) allocateInboundSessionsLocked(in *config.Inbound, ip *inboundPolicy, scopes []sessionScopeInfo, chainSpecs map[string]*config.ChainSpec) {
 	exclusive := ip.exclusive
-	// Reserved members: explicit outbound pins of static users on this
-	// inbound. The operator pinned them by hand; the allocator must not
-	// hand the same proxy to a distributed user (exclusive isolation).
+	// Reserved members: explicit outbound pins and fixed-exit chains of
+	// static users on this inbound. The operator pinned those exits by
+	// hand; the allocator must not hand the same proxy to a distributed
+	// user (exclusive isolation).
 	reserved := map[string]bool{}
 	if exclusive {
 		for _, u := range in.Users {
 			merged := effectivePolicy(in.Policy, u.Policy)
 			if merged.ChainID != "" {
 				if ch, ok := r.chains[merged.ChainID]; ok && len(ch) > 0 {
-					continue // chain route: static, no single pinned member
+					if _, exit, refOK := r.chainExitRef(chainSpecs, merged.ChainID); refOK && exit != "" {
+						reserved[exit] = true // static fixed-exit chain: reserve its exit
+					}
+					continue // pool-exit chains participate as scopes; nothing to reserve
 				}
 			}
 			if merged.OutboundID != "" {
@@ -390,24 +479,35 @@ func (r *Router) installSessionRoute(ip *inboundPolicy, sc sessionScopeInfo, out
 	}
 }
 
-// pinRoute builds the single-member pinned route for an assigned scope: the
-// same shape resolveRoute produces for an explicit outbound_id, but keeping
-// the pool's + the effective policy's filters on the layer. A filter that
-// excludes the assigned member fails the request closed — it never widens
-// the candidate set, which holds exactly the one member. (All current
-// filters are request-independent, so this matches the pre-pin narrowing;
-// a future metadata-dependent filter errs toward fail-closed, never toward
-// another user's proxy.)
+// pinRoute builds the pinned-exit route for an assigned scope: the same
+// shape resolveRoute produces for an explicit outbound_id, but keeping the
+// exit pool's + the effective policy's filters on the pinned layer. For a
+// chain scope the prefix layers ride ahead of the pin unchanged (they were
+// cloned + policy-filtered at classification). A filter that excludes the
+// assigned member fails the request closed — it never widens the candidate
+// set, which holds exactly the one member. (All current filters are
+// request-independent, so this matches the pre-pin narrowing; a future
+// metadata-dependent filter errs toward fail-closed, never toward another
+// user's proxy.)
 func (r *Router) pinRoute(sc sessionScopeInfo, out core.Outbound) core.Chain {
 	var filters []core.Filter
 	if bp := r.pools[sc.poolID]; bp != nil {
 		filters = append(filters, bp.filters...)
 	}
 	filters = append(filters, sc.filters...)
-	return core.Chain{{
+	pin := core.ChainLayer{
 		Filters:  filters,
 		Selector: &poolSelector{Selector: &fixedSelector{out: out}, pool: []core.Outbound{out}},
-	}}
+	}
+	if len(sc.prefix) == 0 {
+		return core.Chain{pin}
+	}
+	// Fresh backing: never append into the prefix slice (its backing may be
+	// shared with the built named chain when the policy carries no filters).
+	ch := make(core.Chain, len(sc.prefix)+1)
+	copy(ch, sc.prefix)
+	ch[len(sc.prefix)] = pin
+	return ch
 }
 
 // recordSession / deleteSession persist binding deltas. Steady-state

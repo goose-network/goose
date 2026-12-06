@@ -177,13 +177,14 @@ const HopLocal = "local"
 
 // SessionAssignment is the durable record of one sticky-session binding: an
 // authenticated scope (one inbound user, or a whole no-auth inbound) sticks
-// to one outbound of its pool until the operator rebinds it or the outbound
-// leaves the pool. At rebuild the router pins the scope's route to this one
-// member, so every request of the scope rides the same proxy — and, with
-// exclusive distribution, no other scope may ride that proxy. Assignments
-// persist across restarts (metrics bucketSessions), which is what keeps a
-// fingerprint-browser profile's exit IP stable for the lifetime of its
-// account.
+// to one outbound of its exit pool until the operator rebinds it or the
+// outbound leaves the pool. At rebuild the router pins the scope's exit to
+// this one member (for a chain route, the last layer; the prefix keeps its
+// normal selection), so every request of the scope rides the same exit
+// proxy — and, with exclusive distribution, no other scope may ride that
+// proxy. Assignments persist across restarts (metrics bucketSessions), which
+// is what keeps a fingerprint-browser profile's exit IP stable for the
+// lifetime of its account.
 type SessionAssignment struct {
 	// Scope identifies the sticky session: the inbound id for a no-auth
 	// listener, or inboundID + "/" + username for an authenticated user.
@@ -192,7 +193,8 @@ type SessionAssignment struct {
 	InboundID string `json:"inboundID"`
 	// User is the authenticated username, empty for a no-auth scope.
 	User string `json:"user,omitempty"`
-	// OutboundID is the pool member this scope sticks to.
+	// OutboundID is the exit-pool member this scope sticks to: the pool
+	// route's member, or the pinned last layer of its chain route.
 	OutboundID string `json:"outboundID"`
 	// AssignedAt is when the binding was first made (or last remapped).
 	AssignedAt time.Time `json:"assignedAt"`
@@ -216,8 +218,8 @@ type StickyView struct {
 	Exclusive   bool                `json:"exclusive"`
 	Assignments []SessionAssignment `json:"assignments"`
 	// Unassigned lists the usernames whose requests fail closed (exclusive
-	// pool exhausted, or the pool route unresolved). The empty string names
-	// the no-auth scope of a userless inbound.
+	// pool exhausted, or the scope's pool / chain-exit pool unresolved). The
+	// empty string names the no-auth scope of a userless inbound.
 	Unassigned []string `json:"unassigned"`
 }
 

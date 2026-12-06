@@ -200,35 +200,49 @@ so a chain can mix pool hops and fixed servers. When a layer id matches
 both a pool and an outbound, the pool wins.
 
 **Sticky sessions (`session`).** An inbound whose policy routes through a
-pool may declare a `SessionSpec`, turning the pool into a per-user
-distributor: every user whose effective route is that pool (including users
-with no policy of their own, and per-user pool overrides) is bound to ONE
+pool — or through a named chain whose LAST layer is a pool — may declare a
+`SessionSpec`, turning that exit pool into a per-user distributor: every
+user whose effective route resolves to such a pool (including users with no
+policy of their own, and per-user pool/chain overrides) is bound to ONE
 member, and the no-auth scope of a userless listener is bound the same way.
+For a chain route only the last hop is pinned — the hop that dials the
+actual target — while the prefix layers keep their normal per-request
+selection, so one account keeps a stable exit IP behind rotating relays.
 The mechanism is rebuild-time pinning, not a runtime selector: the
 allocator (`router/sticky.go`) runs inside rebuild, keeps every still-valid
 persisted binding, places unassigned scopes on the free members with jump
 consistent hash (sorted scopes + sorted filter-admissible candidates →
-deterministic), and
-replaces each participating route with a single-member pinned chain — the
-same shape an explicit `outbound_id` resolves to. Dispatch is unchanged;
-isolation is structural because the route literally contains only the
-user's proxy. Bindings persist in the metrics store (`sessions` bucket) and
-are seeded at router construction, so they survive provider-poll rebuilds
-and engine restarts. `exclusive: true` makes the distribution one-to-one:
-assigned members (and explicit operator pins that are pool members) are
+deterministic), and replaces each participating route's exit with a
+single-member pinned layer — the same shape an explicit `outbound_id`
+resolves to, with the chain's prefix cloned ahead of it. Dispatch is
+unchanged; isolation is structural because the exit layer literally
+contains only the user's proxy. Bindings persist in the metrics store
+(`sessions` bucket) and are seeded at router construction, so they survive
+provider-poll rebuilds and engine restarts. `exclusive: true` makes the
+distribution one-to-one: assigned members (and explicit operator pins —
+`outbound_id` routes and fixed-exit chains — that are pool members) are
 removed from the free set, and a scope that finds no free member gets a
-deny route — its requests fail closed with the session reason instead of
-leaking onto another user's proxy. Reassignment triggers are exactly two:
-the member leaves the pool, or the operator releases the binding
-(`DELETE /api/inbounds/{id}/sticky?user=`). A measured-unreachable assigned
-proxy does NOT reassign — the pinned route fails at the layer-0
-reachability gate, preserving the account's exit identity. The same holds
+whole-route deny chain — its requests fail closed with the session reason
+before any dial, instead of leaking onto another user's proxy.
+Reassignment triggers are pool departure, operator release
+(`DELETE /api/inbounds/{id}/sticky?user=`), and — under `exclusive` — an
+operator's static pin (an `outbound_id` route or a fixed-exit chain) taking
+an already-bound member: the reserved/used sets evict that binding in phase
+1, exactly as a departure would. A measured-unreachable assigned
+proxy does NOT reassign. For pool routes and single-layer chains the pin IS
+layer 0, so it fails at the layer-0 reachability gate; for a multi-layer
+chain the exit rides behind the prefix, where local reachability says
+nothing, so it fails at the final-hop dial instead — either way the
+account's exit identity is preserved. (Request metric rows project onto
+`Chain[0]`, so chain-scope traffic feeds the prefix hop's stats; the pinned
+exit's health comes from probes/full-probes.) The same no-move rule holds
 for a member that turns filter-excluded (e.g. latency past the operator's
 max): the pin stays and fails closed at dispatch; only NEW placements draw
 from the filter-admissible candidate set, so an assigned scope's pin always
-passes its own filters. Users with a
-resolved `chain_id` or `outbound_id` route are static by the operator's own
-choice and are left alone; a user whose route resolves to nothing on a
+passes its own filters. Users with a resolved `outbound_id` route, or a
+chain whose last built layer is a fixed outbound pin, are static by the
+operator's own choice and are left alone (their exits are reserved under
+`exclusive`); a user whose route resolves to nothing on a
 sticky inbound fails closed rather than falling through to the shared
 route. `GET /api/inbounds/{id}/sticky` serves the live view (bindings +
 unassigned users) through the router seam.
