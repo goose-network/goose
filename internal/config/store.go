@@ -180,9 +180,11 @@ type Inbound struct {
 	// pool/chain selection.
 	Session *SessionSpec `json:"session,omitempty"`
 	// Pacing shapes the inbound's traffic toward the target for anti-scraping:
-	// a concurrency cap, a rate limit and a Gaussian delay applied at the LAST
-	// hop of the resolved route (the exit proxy's dial toward the actual
-	// target). Zero value (nil) keeps dispatch unpaced.
+	// per-exit-outbound concurrency, rate and Gaussian-delay budgets applied
+	// at the LAST hop of the resolved route (the exit proxy's dial toward the
+	// actual target), plus optional inbound-wide Total* budgets that cap the
+	// aggregate across ALL exits of the inbound combined. Zero value (nil)
+	// keeps dispatch unpaced.
 	Pacing *PacingSpec `json:"pacing,omitempty"`
 }
 
@@ -223,9 +225,11 @@ func (s *SessionSpec) Sticky() bool { return s != nil }
 // allocates, the rate cap bounds the token bucket, and the delay cap keeps a
 // Gaussian tail from outliving the listener's dial budget.
 const (
-	// PacingMaxConcurrency caps PacingSpec.Concurrency.
+	// PacingMaxConcurrency caps PacingSpec.Concurrency and
+	// PacingSpec.TotalConcurrency.
 	PacingMaxConcurrency = 16384
-	// PacingMaxRate caps PacingSpec.RatePerSecond.
+	// PacingMaxRate caps PacingSpec.RatePerSecond and
+	// PacingSpec.TotalRatePerSecond.
 	PacingMaxRate = 10000
 	// PacingMaxDelayMs caps each Gaussian delay parameter (10 minutes).
 	PacingMaxDelayMs = 600000
@@ -238,16 +242,24 @@ const (
 // toward the actual target — and never to the engine's own probe, exit-check
 // or proxy-server (upstream) dials, which must measure the path unpaced.
 //
-// Gates are keyed per (inbound, exit outbound): each exit proxy the inbound
-// rides gets its OWN concurrency/rate/delay budget, so a pool of exits spreads
-// load while every individual exit IP still looks like a low-rate client.
-// With sticky sessions (one user bound to one exit) this gives each account
-// its own budget naturally. Zero value (nil) keeps dispatch unpaced.
+// Budgets come in two levels. Per-exit gates are keyed per (inbound, exit
+// outbound): each exit OUTBOUND the inbound rides gets its OWN
+// concurrency/rate/delay budget — two outbound entries pointing at the same
+// server/IP each get a full budget — so a pool of exits spreads load while
+// every individual exit still looks like a low-rate client. With sticky
+// sessions each user's BOUND EXIT carries its own budget; accounts sharing an
+// exit share its budget unless exclusive isolation makes bindings one-to-one.
+// The Total* knobs add ONE inbound-wide budget across ALL exit outbounds
+// combined — the ceiling the target fleet sees from this inbound no matter
+// how many exits it rides. Zero value (nil) keeps dispatch unpaced.
 //
-// A request admitted by a gate holds its concurrency slot from admission
-// through the pacing waits, the target dial and the whole bridged transfer,
-// releasing it when the upstream connection closes. The knobs apply in order:
-// concurrency slot, then rate token, then Gaussian delay, then the dial.
+// A request must pass BOTH budgets: total first, then the per-exit gate. A
+// concurrency slot at either level is held from admission through ALL later
+// pacing waits, the target dial and the whole bridged transfer, releasing
+// when the upstream connection closes (or on any wait/dial error). The knobs
+// apply in order: total slot, total token, exit slot, exit token, Gaussian
+// delay (per-exit only), then the dial. Tokens at either level are spent at
+// admission, never refunded on a later failure.
 type PacingSpec struct {
 	// Concurrency caps simultaneous in-flight requests of this inbound
 	// through one exit proxy (including their pacing waits). 0 = unlimited.
@@ -262,6 +274,24 @@ type PacingSpec struct {
 	// set (smooth spacing — the anti-scraping point); raise it to allow
 	// short bursts up to this many requests at once.
 	Burst int `json:"burst"`
+	// TotalConcurrency caps simultaneous in-flight requests of this inbound
+	// across ALL of its exit outbounds combined (including their pacing
+	// waits) — the ceiling the target fleet sees from this inbound no matter
+	// how many exits it rides. Applied BEFORE the per-exit gate. 0 =
+	// unlimited. Negative is rejected at the API; values above
+	// PacingMaxConcurrency are clamped.
+	TotalConcurrency int `json:"total_concurrency"`
+	// TotalRatePerSecond caps how many requests per second this inbound may
+	// admit across ALL of its exit outbounds combined, as ONE token bucket
+	// for the whole inbound. Fractions are allowed (0.5 = one request every
+	// two seconds). 0 = unlimited. Negative is rejected at the API; values
+	// above PacingMaxRate are clamped.
+	TotalRatePerSecond float64 `json:"total_rate_per_second"`
+	// TotalBurst is the total token bucket's burst size. 0 defaults to 1 when
+	// TotalRatePerSecond > 0 (smooth spacing — the anti-scraping point); no
+	// upper clamp. Negative is rejected at the API. Setting it alone (with
+	// no total rate) paces nothing.
+	TotalBurst int `json:"total_burst"`
 	// DelayMeanMs is the mean of the Gaussian delay (milliseconds) added
 	// before each last-hop dial. 0 with DelayStddevMs 0 = no delay.
 	DelayMeanMs int `json:"delay_mean_ms"`
@@ -276,16 +306,20 @@ type PacingSpec struct {
 }
 
 // Active reports whether the spec sets any shaping knob. A declared-but-empty
-// PacingSpec (all zeros) paces nothing, so dispatch skips it entirely.
+// PacingSpec (all zeros) paces nothing, so dispatch skips it entirely. Burst
+// and TotalBurst alone stay inert: a burst size without a rate has nothing
+// to shape.
 func (p PacingSpec) Active() bool {
-	return p.Concurrency > 0 || p.RatePerSecond > 0 || p.DelayMeanMs > 0 || p.DelayStddevMs > 0
+	return p.Concurrency > 0 || p.RatePerSecond > 0 || p.DelayMeanMs > 0 || p.DelayStddevMs > 0 ||
+		p.TotalConcurrency > 0 || p.TotalRatePerSecond > 0
 }
 
 // Normalize applies defaults and clamps to a copy of the spec, so a config
 // loaded from disk (which bypasses API validation) still yields a sane gate:
-// negatives become 0, over-cap values are capped, and the burst/delay-max
-// defaults are filled in. The result is comparable, which is what lets the
-// router keep a live gate across rebuilds when the spec is unchanged.
+// negatives become 0, over-cap values are capped, and the
+// burst/total-burst/delay-max defaults are filled in. The result is
+// comparable, which is what lets the router keep a live gate across rebuilds
+// when the spec is unchanged.
 func (p PacingSpec) Normalize() PacingSpec {
 	if p.Concurrency < 0 {
 		p.Concurrency = 0
@@ -304,6 +338,24 @@ func (p PacingSpec) Normalize() PacingSpec {
 	}
 	if p.RatePerSecond > 0 && p.Burst == 0 {
 		p.Burst = 1
+	}
+	if p.TotalConcurrency < 0 {
+		p.TotalConcurrency = 0
+	}
+	if p.TotalConcurrency > PacingMaxConcurrency {
+		p.TotalConcurrency = PacingMaxConcurrency
+	}
+	if p.TotalRatePerSecond < 0 {
+		p.TotalRatePerSecond = 0
+	}
+	if p.TotalRatePerSecond > PacingMaxRate {
+		p.TotalRatePerSecond = PacingMaxRate
+	}
+	if p.TotalBurst < 0 {
+		p.TotalBurst = 0
+	}
+	if p.TotalRatePerSecond > 0 && p.TotalBurst == 0 {
+		p.TotalBurst = 1
 	}
 	if p.DelayMeanMs < 0 {
 		p.DelayMeanMs = 0

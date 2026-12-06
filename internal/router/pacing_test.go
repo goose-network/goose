@@ -135,7 +135,9 @@ func TestPacingReleaseOnClose(t *testing.T) {
 }
 
 // TestPacingRateLimit: a 50/s token bucket with the default burst of 1 spaces
-// four sequential dials by ~20ms each after the first.
+// four sequential dials by ~20ms each after the first (3 gaps ≈ 60ms). The
+// [55ms, 250ms] window pins the RATE VALUE: a semaphore-swap mutant (~0ms)
+// falls below the floor, a hardcoded rate-5 mutant (~600ms) above the ceiling.
 func TestPacingRateLimit(t *testing.T) {
 	r, _ := pacingRouter(t, &config.PacingSpec{RatePerSecond: 50})
 	meta := metaFor("in", "example.com", "80")
@@ -146,8 +148,8 @@ func TestPacingRateLimit(t *testing.T) {
 		require.NoError(t, c.Close())
 	}
 	elapsed := time.Since(start)
-	assert.GreaterOrEqual(t, elapsed, 50*time.Millisecond, "rate limit must space the dials")
-	assert.Less(t, elapsed, time.Second)
+	assert.GreaterOrEqual(t, elapsed, 55*time.Millisecond, "rate limit must space the dials")
+	assert.LessOrEqual(t, elapsed, 250*time.Millisecond, "the bucket must run at the configured 50/s, not a slower hardcoded rate")
 }
 
 // TestPacingGaussianDelayConstant: stddev 0 makes the delay a constant mean,
@@ -381,7 +383,11 @@ func TestPacingDialErrorReleases(t *testing.T) {
 }
 
 // TestPacingWaitCanceled: cancelling the request context while it queues for a
-// full gate yields pacing_canceled, recorded with that reason slug.
+// full gate yields pacing_canceled, recorded with that reason slug. The
+// held-slot precondition is asserted white-box: with the semaphore FULL the
+// send case can never win the select, so the pre-canceled dial takes the
+// ctx.Done branch deterministically (an empty semaphore would make the select
+// pick a ready case at random).
 func TestPacingWaitCanceled(t *testing.T) {
 	r, _ := pacingRouter(t, &config.PacingSpec{Concurrency: 1})
 	f := unwrap(t, r, "ob1").(*fake.FakeOutbound)
@@ -390,6 +396,9 @@ func TestPacingWaitCanceled(t *testing.T) {
 	held, _, err := r.Dial(context.Background(), meta)
 	require.NoError(t, err)
 	defer held.Close()
+	g := exitGate(r, "in", "ob1")
+	require.NotNil(t, g)
+	require.Equal(t, 1, len(g.sem), "held-slot precondition: the canceled dial must face a FULL semaphore")
 
 	ctx2, cancel := context.WithCancel(context.Background())
 	cancel()

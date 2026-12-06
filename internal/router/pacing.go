@@ -15,28 +15,37 @@ import (
 )
 
 // Anti-scraping traffic pacing (config.PacingSpec on an inbound). The inbound
-// declares a concurrency cap, a rate limit and a Gaussian delay; the router
-// applies them to the LAST hop of the resolved route — the exit proxy's dial
-// toward the actual target — so the target site sees a slow, jittery,
-// human-like connection pattern instead of a scraper's burst.
+// declares concurrency caps and rate limits at two levels — per exit and
+// inbound-wide total — plus a per-exit Gaussian delay; the router applies
+// them to the LAST hop of the resolved route — the exit proxy's dial toward
+// the actual target — so the target site sees a slow, jittery, human-like
+// connection pattern instead of a scraper's burst.
 //
-// Gates are keyed per (inbound, exit outbound): each exit proxy the inbound
-// rides gets its OWN budget, so a pool of exits spreads load while every
-// individual exit IP still looks like a low-rate client. With sticky sessions
-// (one user bound to one exit) this gives each account its own budget.
+// Per-exit gates are keyed per (inbound, exit outbound): each exit OUTBOUND
+// the inbound rides gets its OWN budget — two outbound entries pointing at
+// one server/IP each get a full budget — so a pool of exits spreads load
+// while every individual exit still looks like a low-rate client. With sticky
+// sessions each user's BOUND EXIT carries its own budget; accounts sharing an
+// exit share its budget unless exclusive isolation makes bindings one-to-one.
+// The total gate is ONE gate per inbound, bounding the aggregate across ALL
+// exit outbounds combined — the ceiling the target fleet sees from this
+// inbound no matter how many exits it rides.
 //
 // Only dispatch is paced. The gate is looked up by meta.InboundID, which ONLY
 // real inbound listeners set; the engine's own probe, full-probe, exit-check
 // and proxy-server (upstream) dials build a fresh Metadata with an empty
-// InboundID, so they ride unpaced and keep measuring the true path.
+// InboundID, so they ride unpaced (both levels) and keep measuring the true
+// path.
 //
-// A request admitted by a gate holds its concurrency slot from admission
-// through the pacing waits, the target dial and the whole bridged transfer.
-// The slot is released when the upstream connection closes: dialHops wraps the
-// final conn in a pacedConn whose Close releases, and Bridge's deferred
-// upstream.Close (or the idle timer, or a dial error) is what fires it. The
-// knobs apply in order: concurrency slot, then rate token, then Gaussian
-// delay, then the dial.
+// A request must pass BOTH budgets, in order: total slot -> total token ->
+// exit slot -> exit token -> Gaussian delay (per-exit only) -> dial. A
+// concurrency slot at either level is held from admission through ALL later
+// waits, the target dial and the whole bridged transfer. It is released when
+// the upstream connection closes: dialHops wraps the final conn in a
+// pacedConn whose Close fires the composed two-level release, and Bridge's
+// deferred upstream.Close (or the idle timer, or a wait/dial error) is what
+// triggers it. Tokens at either level are spent at admission and never
+// refunded on a later failure.
 
 // Pacing wait failures. Typed so the metric row carries a pacing reason slug
 // rather than a generic network timeout/canceled: the request was refused by
@@ -58,19 +67,27 @@ func pacingWaitErr(err error) error {
 	return fmt.Errorf("%w: %w", errPacingTimeout, err)
 }
 
-// inboundPacer is one inbound's live pacing state: its normalized spec plus
-// the per-exit gates built lazily at dial time. It survives a rebuild when the
-// spec is unchanged (reconcilePacingLocked), so token-bucket state and
-// in-flight slot counts are not reset by provider churn. Guarded by mu.
+// inboundPacer is one inbound's live pacing state: its normalized spec, the
+// eager inbound-wide total gate and the per-exit gates built lazily at dial
+// time. It survives a rebuild when the spec is unchanged
+// (reconcilePacingLocked), so token-bucket state and in-flight slot counts —
+// at BOTH levels — are not reset by provider churn. Guarded by mu.
 type inboundPacer struct {
 	spec  config.PacingSpec // normalized; comparable, which is the keep-across-rebuild test
 	mu    sync.Mutex
-	gates map[string]*pacingGate // keyed by exit outbound ID
+	gates map[string]*pacingGate // per-exit gates, keyed by exit outbound ID
+	// total is the ONE inbound-wide gate (Total* knobs), built eagerly when
+	// the pacer is created and immutable for its lifetime, so acquire reads
+	// it without mu. nil when no total knob is set. It is never pruned: it
+	// belongs to the inbound, not to any exit outbound.
+	total *pacingGate
 }
 
-// pacingGate is one (inbound, exit outbound) budget: a concurrency semaphore,
-// a rate token bucket and the Gaussian delay parameters. Either limiter is
-// nil when its knob is unset (unlimited).
+// pacingGate is one budget: a concurrency semaphore, a rate token bucket and
+// the Gaussian delay parameters. It serves both levels — a per-(inbound,
+// exit outbound) gate built from the per-exit fields, or the inbound-wide
+// total gate built from the Total* fields (which carries no delay knobs).
+// Either limiter is nil when its knob is unset (unlimited).
 type pacingGate struct {
 	sem     chan struct{} // buffered to Concurrency; nil = unlimited
 	limiter *rate.Limiter // nil = unlimited
@@ -79,6 +96,8 @@ type pacingGate struct {
 	max     time.Duration // sampled-delay clamp
 }
 
+// newPacingGate builds one PER-EXIT gate from the spec's per-exit fields:
+// Concurrency/RatePerSecond/Burst plus the Gaussian delay knobs.
 func newPacingGate(spec config.PacingSpec) *pacingGate {
 	g := &pacingGate{
 		mean:   time.Duration(spec.DelayMeanMs) * time.Millisecond,
@@ -95,11 +114,28 @@ func newPacingGate(spec config.PacingSpec) *pacingGate {
 	return g
 }
 
+// newTotalPacingGate builds the ONE inbound-wide total gate from the Total*
+// fields: a semaphore and a token bucket covering ALL exit outbounds of the
+// inbound combined. Delay stays per-exit only, so mean/stddev/max stay 0.
+func newTotalPacingGate(spec config.PacingSpec) *pacingGate {
+	g := &pacingGate{}
+	if spec.TotalConcurrency > 0 {
+		g.sem = make(chan struct{}, spec.TotalConcurrency)
+	}
+	if spec.TotalRatePerSecond > 0 {
+		// spec is normalized, so TotalBurst >= 1 whenever a total rate is set.
+		g.limiter = rate.NewLimiter(rate.Limit(spec.TotalRatePerSecond), spec.TotalBurst)
+	}
+	return g
+}
+
 // acquire admits one request through the gate, blocking on the concurrency
 // slot, the rate token and the Gaussian delay in that order. It returns an
 // idempotent release func the caller MUST invoke when the request's upstream
-// connection closes (or on any error after admission). A nil release with a
-// nil error means the gate imposes no concurrency cap (nothing to release).
+// connection closes (or on any error after admission). The release is always
+// non-nil on success — a no-op when the gate imposes no concurrency cap.
+// (The (nil, nil) "nothing to release" result belongs to Router.acquirePacing's
+// seam for inbounds with no active pacing, not to this method.)
 func (g *pacingGate) acquire(ctx context.Context) (func(), error) {
 	if g.sem != nil {
 		select {
@@ -155,9 +191,23 @@ func (g *pacingGate) sampleDelay() time.Duration {
 	return time.Duration(d)
 }
 
-// acquire looks up (or lazily builds) the gate for one exit outbound and
-// admits the request through it.
+// acquire admits one request through BOTH budgets: the inbound-wide total
+// gate FIRST (when present), then the per-exit gate for outboundID, looked
+// up (or lazily built) under mu. A per-exit failure releases the total
+// admission before returning the error. On success it returns ONE composed
+// idempotent release (sync.Once over both levels' releases) that the caller
+// fires when the upstream connection closes; it is non-nil whenever any
+// level admitted, and reduces to the single level's release when the other
+// is absent.
 func (p *inboundPacer) acquire(ctx context.Context, outboundID string) (func(), error) {
+	var totalRelease func()
+	if p.total != nil { // immutable after construction; no lock needed
+		rel, err := p.total.acquire(ctx)
+		if err != nil {
+			return nil, err
+		}
+		totalRelease = rel
+	}
 	p.mu.Lock()
 	g, ok := p.gates[outboundID]
 	if !ok {
@@ -165,13 +215,30 @@ func (p *inboundPacer) acquire(ctx context.Context, outboundID string) (func(), 
 		p.gates[outboundID] = g
 	}
 	p.mu.Unlock()
-	return g.acquire(ctx)
+	exitRelease, err := g.acquire(ctx)
+	if err != nil {
+		if totalRelease != nil {
+			totalRelease()
+		}
+		return nil, err
+	}
+	if totalRelease == nil {
+		return exitRelease, nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			exitRelease()
+			totalRelease()
+		})
+	}, nil
 }
 
-// pruneGates drops gates whose exit outbound no longer exists, bounding the
-// map across provider churn. An in-flight request still holding a slot on a
-// pruned gate releases into the orphaned object harmlessly; it is garbage
-// collected once the last such connection closes.
+// pruneGates drops PER-EXIT gates whose exit outbound no longer exists,
+// bounding the map across provider churn. The total gate is never touched:
+// it belongs to the inbound, not to any exit. An in-flight request still
+// holding a slot on a pruned gate releases into the orphaned object
+// harmlessly; it is garbage collected once the last such connection closes.
 func (p *inboundPacer) pruneGates(live map[string]core.Outbound) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -183,9 +250,10 @@ func (p *inboundPacer) pruneGates(live map[string]core.Outbound) {
 }
 
 // acquirePacing is dialHops' seam: it returns the release func for the final
-// hop's exit outbound, or (nil, nil) when the inbound declares no active
-// pacing. The pacer lookup is under the read lock; the waits themselves run
-// without it, per dialChain's no-lock-during-dial rule.
+// hop's exit outbound — composed across the total and per-exit levels when
+// both are set — or (nil, nil) when the inbound declares no active pacing.
+// The pacer lookup is under the read lock; the waits themselves run without
+// it, per dialChain's no-lock-during-dial rule.
 func (r *Router) acquirePacing(ctx context.Context, inboundID, outboundID string) (func(), error) {
 	r.mu.RLock()
 	p := r.pacing[inboundID]
@@ -197,10 +265,12 @@ func (r *Router) acquirePacing(ctx context.Context, inboundID, outboundID string
 }
 
 // reconcilePacingLocked is rebuild's pacing pass. It rebuilds the per-inbound
-// pacer map from the epoch snapshot, KEEPING a live pacer (and its gates'
-// token/slot state) when the normalized spec is unchanged, and dropping
-// pacers for inbounds that disappeared or turned pacing off. Caller holds
-// r.mu. Runs after the outbounds pass so pruneGates sees the new fleet.
+// pacer map from the epoch snapshot, KEEPING a live pacer (and its total and
+// per-exit gates' token/slot state) when the normalized spec is unchanged,
+// and dropping pacers for inbounds that disappeared or turned pacing off.
+// A fresh pacer builds its total gate EAGERLY from the normalized spec;
+// per-exit gates stay lazy. Caller holds r.mu. Runs after the outbounds pass
+// so pruneGates sees the new fleet.
 func (r *Router) reconcilePacingLocked(inbounds []*config.Inbound) {
 	next := make(map[string]*inboundPacer, len(inbounds))
 	for _, in := range inbounds {
@@ -216,13 +286,18 @@ func (r *Router) reconcilePacingLocked(inbounds []*config.Inbound) {
 			next[in.ID] = p
 			continue
 		}
-		next[in.ID] = &inboundPacer{spec: spec, gates: map[string]*pacingGate{}}
+		p := &inboundPacer{spec: spec, gates: map[string]*pacingGate{}}
+		if spec.TotalConcurrency > 0 || spec.TotalRatePerSecond > 0 {
+			p.total = newTotalPacingGate(spec)
+		}
+		next[in.ID] = p
 	}
 	r.pacing = next
 }
 
 // pacedConn wraps the final hop's upstream connection so closing it releases
-// the concurrency slot the request holds. It embeds net.Conn, forwarding every
+// the pacing admission the request holds (the total and per-exit concurrency
+// slots, via the composed release). It embeds net.Conn, forwarding every
 // method (Read/Write/RemoteAddr/the path recorder's peerAddr probe) unchanged;
 // only Close is decorated. release is already idempotent (sync.Once inside
 // acquire), so the wrapper needs no guard of its own — Bridge's deferred

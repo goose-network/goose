@@ -394,7 +394,7 @@ func (s *Server) validateEngine(e config.Engine) error {
 // createInbound godoc
 //
 //	@Summary      Create or replace an inbound
-//	@Description  Creates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.
+//	@Description  Creates (or replaces) an inbound listener. When the body carries no id, the id must be supplied in the URL path (/api/inbounds/{id}); when both are present they must match. The policy routes the inbound (or, via per-user policy overrides, each user) to a named chain (chain_id), one pinned outbound server (outbound_id), or a single pool (pool_id, optionally narrowed by filters) — in that order of preference; when none is set, any available outbound. A user policy that sets any route field replaces the inbound's route as a group, and user filters are the user's own (replacing the inbound-level ones). Filters narrow every layer of a named chain too. An optional pacing spec shapes the inbound's traffic for anti-scraping: a concurrency cap, a rate limit (requests/second, token bucket) and a Gaussian delay (mean/stddev milliseconds) applied at the LAST hop of the resolved route — the exit proxy's dial toward the actual target — with a separate budget per exit outbound, plus optional inbound-wide total budgets (total_concurrency, total_rate_per_second, total_burst) capping the aggregate across ALL exits combined and applied before the per-exit gate; probe and upstream dials are never paced. Negative pacing values are rejected with 400; over-cap values are clamped. Changes apply live: the engine starts/stops listeners on the next config version bump.
 //	@Tags         inbounds
 //	@Accept       json
 //	@Produce      json
@@ -496,6 +496,12 @@ func validateInboundPacing(in *config.Inbound) error {
 		return errors.New("pacing.rate_per_second must not be negative")
 	case p.Burst < 0:
 		return errors.New("pacing.burst must not be negative")
+	case p.TotalConcurrency < 0:
+		return errors.New("pacing.total_concurrency must not be negative")
+	case p.TotalRatePerSecond < 0:
+		return errors.New("pacing.total_rate_per_second must not be negative")
+	case p.TotalBurst < 0:
+		return errors.New("pacing.total_burst must not be negative")
 	case p.DelayMeanMs < 0 || p.DelayStddevMs < 0 || p.DelayMaxMs < 0:
 		return errors.New("pacing delay parameters must not be negative")
 	}

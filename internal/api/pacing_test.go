@@ -29,6 +29,9 @@ func TestInboundPacingValidation(t *testing.T) {
 		{"concurrency", config.PacingSpec{Concurrency: -1}, "pacing.concurrency"},
 		{"rate", config.PacingSpec{RatePerSecond: -0.5}, "pacing.rate_per_second"},
 		{"burst", config.PacingSpec{RatePerSecond: 1, Burst: -2}, "pacing.burst"},
+		{"total_concurrency", config.PacingSpec{TotalConcurrency: -1}, "pacing.total_concurrency must not be negative"},
+		{"total_rate", config.PacingSpec{TotalRatePerSecond: -0.5}, "pacing.total_rate_per_second must not be negative"},
+		{"total_burst", config.PacingSpec{TotalRatePerSecond: 1, TotalBurst: -2}, "pacing.total_burst must not be negative"},
 		{"mean", config.PacingSpec{DelayMeanMs: -10}, "pacing delay"},
 		{"stddev", config.PacingSpec{DelayStddevMs: -10}, "pacing delay"},
 		{"max", config.PacingSpec{DelayMaxMs: -10}, "pacing delay"},
@@ -52,6 +55,41 @@ func TestInboundPacingValidation(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &echoed))
 	require.NotNil(t, echoed.Pacing)
 	assert.Equal(t, *good.Pacing, *echoed.Pacing)
+
+	// Valid TOTAL spec → 201, echoed RAW: TotalBurst 0 stays 0 (the default-to-1
+	// happens in Normalize at the live gate, never at write), and the total_*
+	// JSON keys are present even at zero (no omitempty, T1).
+	total := base
+	total.Pacing = &config.PacingSpec{TotalConcurrency: 2, TotalRatePerSecond: 0.5}
+	code, body = do(t, hs, http.MethodPost, "/api/inbounds", "", total)
+	require.Equal(t, http.StatusCreated, code)
+	echoed = config.Inbound{}
+	require.NoError(t, json.Unmarshal(body, &echoed))
+	require.NotNil(t, echoed.Pacing)
+	assert.Equal(t, *total.Pacing, *echoed.Pacing)
+	assert.Equal(t, 0, echoed.Pacing.TotalBurst, "the stored spec must stay RAW — no Normalize at write")
+	var raw struct {
+		Pacing map[string]json.RawMessage `json:"pacing"`
+	}
+	require.NoError(t, json.Unmarshal(body, &raw))
+	for _, key := range []string{"total_concurrency", "total_rate_per_second", "total_burst"} {
+		require.Contains(t, raw.Pacing, key, "total knobs must echo even at zero (no omitempty)")
+	}
+	assert.Equal(t, "0", string(raw.Pacing["total_burst"]))
+
+	// Over-cap total values are clamped at the LIVE gate, not rejected at
+	// write: the API accepts them and echoes the raw over-cap spec.
+	over := base
+	over.Pacing = &config.PacingSpec{
+		TotalConcurrency:   config.PacingMaxConcurrency + 100,
+		TotalRatePerSecond: config.PacingMaxRate + 1,
+	}
+	code, body = do(t, hs, http.MethodPost, "/api/inbounds", "", over)
+	require.Equal(t, http.StatusCreated, code, "over-cap total knobs must be clamped, not rejected")
+	echoed = config.Inbound{}
+	require.NoError(t, json.Unmarshal(body, &echoed))
+	require.NotNil(t, echoed.Pacing)
+	assert.Equal(t, *over.Pacing, *echoed.Pacing, "the echoed spec keeps the raw over-cap values")
 
 	// No pacing at all stays valid (the field is optional).
 	code, _ = do(t, hs, http.MethodPost, "/api/inbounds", "", base)

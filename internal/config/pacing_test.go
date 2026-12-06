@@ -61,4 +61,61 @@ func TestPacingActive(t *testing.T) {
 	assert.True(t, PacingSpec{DelayStddevMs: 1}.Active())
 	// A burst alone (no rate) is inert: the bucket it would size does not exist.
 	assert.False(t, PacingSpec{Burst: 5}.Active())
+	// The Total* knobs mirror the per-exit ones (T3).
+	assert.True(t, PacingSpec{TotalConcurrency: 1}.Active())
+	assert.True(t, PacingSpec{TotalRatePerSecond: 0.5}.Active())
+	assert.False(t, PacingSpec{TotalBurst: 5}.Active(), "total burst alone must stay inert")
+}
+
+// TestPacingTotalNormalizeDefaults: Normalize fills the total-burst default
+// (1 when a total rate is set — smooth spacing), keeps explicit values, stays
+// idempotent and comparable (the router's keep-gate-across-rebuild test is
+// normalized-spec equality).
+func TestPacingTotalNormalizeDefaults(t *testing.T) {
+	p := PacingSpec{TotalConcurrency: 4, TotalRatePerSecond: 2.5}.Normalize()
+	assert.Equal(t, 4, p.TotalConcurrency)
+	assert.Equal(t, 2.5, p.TotalRatePerSecond)
+	assert.Equal(t, 1, p.TotalBurst) // smooth spacing by default
+	assert.True(t, p.Active())
+	assert.Equal(t, p, p.Normalize()) // idempotent + comparable
+
+	// An explicit total burst survives; no total rate → no default filled in.
+	p = PacingSpec{TotalRatePerSecond: 10, TotalBurst: 7}.Normalize()
+	assert.Equal(t, 7, p.TotalBurst)
+	p = PacingSpec{TotalBurst: 7}.Normalize()
+	assert.Equal(t, 7, p.TotalBurst)
+	assert.False(t, p.Active())
+
+	// Total knobs normalize independently of the per-exit ones.
+	p = PacingSpec{RatePerSecond: 1, TotalRatePerSecond: 1}.Normalize()
+	assert.Equal(t, 1, p.Burst)
+	assert.Equal(t, 1, p.TotalBurst)
+	assert.Equal(t, p, p.Normalize())
+}
+
+// TestPacingTotalNormalizeClamps: negative Total* knobs become 0 (a config
+// loaded from disk bypasses API validation), over-cap values are capped at
+// the same ceilings as the per-exit knobs, and TotalBurst has NO upper clamp
+// (mirrors Burst).
+func TestPacingTotalNormalizeClamps(t *testing.T) {
+	p := PacingSpec{
+		TotalConcurrency:   -1,
+		TotalRatePerSecond: -2,
+		TotalBurst:         -3,
+	}.Normalize()
+	assert.Equal(t, PacingSpec{}, p)
+	assert.False(t, p.Active())
+
+	p = PacingSpec{
+		TotalConcurrency:   PacingMaxConcurrency + 1,
+		TotalRatePerSecond: PacingMaxRate + 1,
+	}.Normalize()
+	assert.Equal(t, PacingMaxConcurrency, p.TotalConcurrency)
+	assert.Equal(t, float64(PacingMaxRate), p.TotalRatePerSecond)
+	assert.Equal(t, 1, p.TotalBurst)
+
+	// TotalBurst has no upper clamp: a huge explicit burst survives.
+	p = PacingSpec{TotalRatePerSecond: 1, TotalBurst: 1 << 20}.Normalize()
+	assert.Equal(t, 1<<20, p.TotalBurst)
+	assert.Equal(t, p, p.Normalize())
 }

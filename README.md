@@ -258,6 +258,9 @@ engine's own probes or proxy-server fetches:
       "concurrency": 2,
       "rate_per_second": 0.5,
       "burst": 1,
+      "total_concurrency": 8,
+      "total_rate_per_second": 2,
+      "total_burst": 1,
       "delay_mean_ms": 1200,
       "delay_stddev_ms": 400
     }
@@ -267,24 +270,42 @@ engine's own probes or proxy-server fetches:
 
 Semantics:
 
-- **Per exit proxy.** Each outbound the inbound rides gets its own budget:
-  with the spec above, every exit IP in `fleet` sees at most 2 simultaneous
-  connections and one new request every ~2 seconds. Combined with
-  `session` (sticky per-user exits), each account paces its own exit.
-- **Knob order.** A request takes a concurrency slot, waits for a rate
+- **Per exit proxy.** Each exit outbound the inbound rides gets its own
+  budget — budgets key on the outbound ID, so two outbound entries pointing
+  at one server/IP each get a full budget: with the spec above, each exit
+  outbound in `fleet` sees at most 2 simultaneous connections and one new
+  request every ~2 seconds. Combined with `session` (sticky per-user exits),
+  each account's **bound exit** carries its own budget; accounts sharing an
+  exit share its budget unless `session.exclusive` makes the bindings
+  one-to-one.
+- **Total budget.** `total_concurrency`, `total_rate_per_second` and
+  `total_burst` cap the inbound across **all** of its exits combined — the
+  ceiling the target fleet sees no matter how many exits the route rides.
+  One budget per inbound (not per exit); a request must pass both levels,
+  total first: with the spec above the whole inbound rides at most 8
+  simultaneous connections and 2 new requests per second, while each
+  individual exit still keeps its own smaller budget. `0` = unlimited;
+  `total_burst` defaults to 1 (smooth spacing) when a total rate is set, and
+  setting it alone paces nothing. The total level has no delay knobs — the
+  Gaussian delay stays per-exit only.
+- **Knob order.** A request takes a total concurrency slot, waits for a
+  total rate token, takes an exit concurrency slot, waits for an exit rate
   token, sleeps a Gaussian delay `N(delay_mean_ms, delay_stddev_ms)`
   (clamped to `[0, delay_max_ms]`; default max = mean + 4×stddev), then the
   exit dials the target. `delay_stddev_ms: 0` makes the delay constant;
   `burst` defaults to 1 (smooth spacing) when a rate is set.
-- **Slot lifetime.** The concurrency slot is held for the whole request —
-  pacing waits, dial and bridged transfer — and released when the upstream
-  connection closes. Requests that wait past their deadline fail with a
-  `pacing_timeout` / `pacing_canceled` metric reason.
+- **Slot lifetime.** A concurrency slot at either level is held for the
+  whole request — pacing waits, dial and bridged transfer — and released
+  when the upstream connection closes. Requests that wait past their
+  deadline fail with a `pacing_timeout` / `pacing_canceled` metric reason.
 - **Zero = off.** Every knob defaults to unlimited/no delay; omit `pacing`
   entirely for unpaced dispatch. Negative values are rejected (400);
-  over-cap values are clamped (concurrency 16384, rate 10000/s, delay
-  parameters 600000 ms). Live budgets survive provider churn and config
-  rebuilds; a spec edit resets them.
+  over-cap values are clamped (concurrency and total_concurrency 16384,
+  rate and total_rate_per_second 10000/s, delay parameters 600000 ms);
+  `burst` and `total_burst` have no upper clamp. Clamping happens at the
+  live gate (the router's `Normalize`): the stored and echoed spec keeps
+  the raw values. Live budgets survive provider churn and config rebuilds;
+  a spec edit resets them.
 
 ### Routed provider fetches (`upstream_proxy`)
 
